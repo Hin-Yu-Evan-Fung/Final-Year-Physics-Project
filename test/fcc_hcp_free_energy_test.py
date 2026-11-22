@@ -42,12 +42,12 @@ def main():
             packing_fraction, radius, lattice_type, nx, ny, nz
         )
 
-        state = hpmc.State(
-            hpmc.ParticleType.Sphere, box, radius=radius
-        )
+        cfg = hpmc.SphereConfig(radius=radius)
+        lat = hpmc.Lattice.from_box_lengths(box[0], box[1], box[2])
+        state = hpmc.State(cfg, lat)
         state.set_coords(x, y, z)
 
-        if state.count_overlaps() != 0:
+        if state.count_all_overlaps() != 0:
             raise RuntimeError("Initial configuration contains overlaps")
 
         return state
@@ -55,7 +55,7 @@ def main():
 
     fcc = make_state("fcc")
     hcp = make_state("hcp")
-    n_particles = fcc.n_particles()
+    n_particles = fcc.n()
 
     production_seed = 12345
     engine = hpmc.LSMCEngine(
@@ -103,8 +103,8 @@ def main():
     for sweep in range(1, production_sweeps + 1):
         engine.run_batch(sweeps=1, max_disp=max_disp)
 
-        phase = 0 if engine.active_lattice == "A" else 1
-        index = engine.current_M - min_M
+        phase = 0 if engine.active_lattice == hpmc.LatticeType.A else 1
+        index = engine.M - min_M
         histogram[phase, index] += 1
 
         if previous_phase is not None and phase != previous_phase:
