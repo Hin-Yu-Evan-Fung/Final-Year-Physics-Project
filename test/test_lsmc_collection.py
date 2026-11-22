@@ -13,11 +13,9 @@ def test_collection_counts_from_python():
             packing_fraction, radius, lattice_type, 6, 6, 6
         )
 
-        state = hpmc.State(
-            hpmc.ParticleType.Sphere,
-            box,
-            radius=radius,
-        )
+        cfg = hpmc.SphereConfig(radius=radius)
+        lat = hpmc.Lattice.from_box_lengths(*box)
+        state = hpmc.State(cfg, lat)
         state.set_coords(x, y, z)
         return state
 
@@ -38,7 +36,7 @@ def test_collection_counts_from_python():
         for to_M in range(min_M, max_M + 1)
     )
 
-    assert total == sweeps * fcc.n_particles()
+    assert total == sweeps * fcc.n()
 
     engine.reset_transition_matrix()
 

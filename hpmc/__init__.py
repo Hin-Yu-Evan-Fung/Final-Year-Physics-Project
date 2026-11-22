@@ -1,13 +1,17 @@
-from .core import (
+from .hpmc_ext import (
+    BoxEngine,
+    Lattice,
+    LatticeType,
     LSMCEngine,
-    ParticleType,
-    SingleBoxEngine,
+    SphereConfig,
     State,
 )
 
 __all__ = [
+    "BoxEngine",
     "LSMCEngine",
-    "ParticleType",
-    "SingleBoxEngine",
+    "Lattice",
+    "LatticeType",
+    "SphereConfig",
     "State",
 ]

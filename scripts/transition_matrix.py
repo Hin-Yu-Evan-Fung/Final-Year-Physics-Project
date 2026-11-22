@@ -49,14 +49,12 @@ def make_state(lattice_type: str) -> hpmc.State:
         nz,
     )
 
-    state = hpmc.State(
-        hpmc.ParticleType.Sphere,
-        box,
-        radius=radius,
-    )
+    cfg = hpmc.SphereConfig(radius=radius)
+    lat = hpmc.Lattice.from_box_lengths(box[0], box[1], box[2])
+    state = hpmc.State(cfg, lat)
     state.set_coords(x, y, z)
 
-    assert state.count_overlaps() == 0, (
+    assert state.count_all_overlaps() == 0, (
         f"Initial {lattice_type.upper()} configuration contains overlaps"
     )
 
@@ -65,9 +63,9 @@ def make_state(lattice_type: str) -> hpmc.State:
 fcc = make_state("fcc")
 hcp = make_state("hcp")
 
-n_particles = fcc.n_particles()
+n_particles = fcc.n()
 
-assert n_particles == hcp.n_particles()
+assert n_particles == hcp.n()
 assert n_particles == nx * ny * nz
 
 
@@ -435,7 +433,7 @@ with Sim(
         sim.record_batch(reference_index, n_particles)
         sim.update_log(batch)
         trip_anchor, trip_crossed, round_trips = observe_round_trip(
-            engine.current_M, left_threshold, right_threshold,
+            engine.M, left_threshold, right_threshold,
             trip_anchor, trip_crossed, round_trips,
         )
 
@@ -449,7 +447,7 @@ with Sim(
         print(
             f"Batch {batch}: "
             f"{sampled}/{n_bins} rows sampled, "
-            f"M = {engine.current_M}"
+            f"M = {engine.M}"
         )
         T = calculate_transition_matrix(collection)
 
@@ -459,7 +457,7 @@ with Sim(
             bias=np.array(engine.bias_weights, copy=True),
             macrostates=macrostates,
             batch=batch,
-            current_M=engine.current_M,
+            M=engine.M,
         )
         try:
             bias, estimated, learned = calculate_bias(

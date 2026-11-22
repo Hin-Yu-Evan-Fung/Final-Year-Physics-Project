@@ -10,15 +10,13 @@ TEST(LSMCTransitionMatrixTest, RecordsEveryTranslationAttempt) {
 
     // Two initially overlap-free configurations, with two spheres each.
     auto state_a = std::make_shared<State>(
-        ParticleType::Sphere,
-        Vec3{10.0, 10.0, 10.0},
-        SphereConfig{0.5}
+        SphereConfig{0.5},
+        Lattice::from_cubic(10.0)
     );
 
     auto state_b = std::make_shared<State>(
-        ParticleType::Sphere,
-        Vec3{10.0, 10.0, 10.0},
-        SphereConfig{0.5}
+        SphereConfig{0.5},
+        Lattice::from_cubic(10.0)
     );
 
     const std::vector<double> x_a{2.0, 6.0};
