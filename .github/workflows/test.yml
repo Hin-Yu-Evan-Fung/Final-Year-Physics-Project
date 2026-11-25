@@ -46,10 +46,6 @@ jobs:
     - name: Run C++ tests
       run: ./build/hpmc_tests
 
-    - name: Verify Python extension import
-      run: |
-          python -c "import sys; import hpmc.hpmc_ext as ext; print(sys.executable); print(ext.__file__)"
-
     - name: Run pytest
       run: python -m pytest
 
