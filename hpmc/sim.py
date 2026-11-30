@@ -28,15 +28,26 @@ class SimConfig:
 
 
 class Sim:
-    def __init__(self, engine: LSMCEngine, cfg: SimConfig, outdir: str):
+    """Manage progress and output around a caller-controlled simulation loop.
+
+    Disable free-energy recording while training an adaptive bias. Plot saving
+    can be enabled later once the caller's convergence checks pass.
+    """
+
+    def __init__(
+        self, engine: LSMCEngine, cfg: SimConfig, outdir: str,
+        measure_free_energy: bool = True, save_bias_plots: bool = True,
+    ):
         self.lsmc: LSMCEngine = engine
         self.cfg = cfg
         self.outdir = outdir
+        self.measure_free_energy = measure_free_energy
+        self.save_bias_plots = save_bias_plots
 
         self.start_time = 0.0
         self.elapsed_time = 0.0
 
-        self.delta_F: float = 0.0
+        self.delta_F: float = 0.0 if measure_free_energy else float("nan")
         self.delta_F_hist: list[float] = []
         self.total_visit_counts: np.ndarray = np.zeros_like(
             self.lsmc.visit_counts, dtype=np.uint64
@@ -70,7 +81,8 @@ class Sim:
             self._progress.stop()
 
         self.save_result()
-        self.save_summary_plots()
+        if self.save_bias_plots:
+            self.save_summary_plots()
         self.print_summary()
 
         if exc_type is KeyboardInterrupt:
@@ -97,14 +109,15 @@ class Sim:
         self.lsmc.set_bias_weights(weights - np.max(weights))
 
     def record_batch(self, m_off: int, n_particles: int) -> None:
-        """Record a batch and calculate the free energy difference estimate"""
+        """Advance progress and optionally record a free-energy estimate."""
 
-        counts = self.total_visit_counts + self.lsmc.visit_counts
-        if np.min(counts) > 0:
-            self.delta_F = calculate_free_energy(
-                counts, self.lsmc.bias_weights, m_off, n_particles
-            )
-        self.delta_F_hist.append(self.delta_F)
+        if self.measure_free_energy:
+            counts = self.total_visit_counts + self.lsmc.visit_counts
+            if np.min(counts) > 0:
+                self.delta_F = calculate_free_energy(
+                    counts, self.lsmc.bias_weights, m_off, n_particles
+                )
+            self.delta_F_hist.append(self.delta_F)
 
         self.batches_executed += 1
 
@@ -125,8 +138,12 @@ class Sim:
             delta_F=self.delta_F,
             delta_F_hist=np.array(self.delta_F_hist),
             bias_weights=np.array(self.lsmc.bias_weights),
-            total_visit_counts=np.array(self.total_visit_counts),
+            total_visit_counts=np.array(
+                self.total_visit_counts if self.measure_free_energy
+                else self.lsmc.visit_counts
+            ),
             batches_executed=self.batches_executed,
+            free_energy_recorded=self.measure_free_energy,
         )
 
     def save_summary_plots(self):
@@ -138,7 +155,7 @@ class Sim:
             m_axis,
             self.lsmc.bias_weights,
             f"{self.outdir}/final_bias.png",
-            "Wang Landau Bias",
+            "Sampling bias",
             "Overlap parameter M",
             "Bias",
             xlim=(min_m, max_m),
@@ -148,7 +165,7 @@ class Sim:
             m_axis,
             np.exp(self.lsmc.bias_weights),
             f"{self.outdir}/final_bias_exp.png",
-            "Wang Landau Bias",
+            "Exponentiated sampling bias",
             "Overlap parameter M",
             "Exp(Bias)",
             xlim=(min_m, max_m),
@@ -187,6 +204,13 @@ class Sim:
         assert self._task_id is not None, "Task has to be defined"
         assert self._progress is not None, "Progress has to be defined"
 
+        if not self.measure_free_energy:
+            self._progress.update(
+                self._task_id,
+                description=f"[bold blue]TMMC training[/] ({batches_per_sec:.1f} b/s)",
+            )
+            return
+
         self._progress.update(
             self._task_id,
             description=(
@@ -218,10 +242,12 @@ class Sim:
                 ("Sweeps Per Batch", f"{self.cfg.sweeps_per_batch:,}"),
                 ("Total Engine Sweeps", f"{total_sweeps_executed:,}"),
             ],
-            [
+            ([
                 ("Final Convergence ln(f)", f"{self.lsmc.wl_ln_f:.10f}"),
                 ("Final Delta F Estimate", f"{self.delta_F:.5f} Kb*T"),
-            ],
+            ] if self.measure_free_energy else [
+                ("Measurement", "Bias training; free energy not measured"),
+            ]),
             [
                 ("Total Execution Time", f"{elapsed:.2f} seconds"),
                 (
