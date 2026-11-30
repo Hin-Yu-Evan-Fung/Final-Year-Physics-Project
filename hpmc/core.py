@@ -7,6 +7,7 @@ from .hpmc_ext import LSMCEngine as _LSMCEngine
 from .hpmc_ext import ParticleType
 from .hpmc_ext import SingleBoxEngine as _SingleBoxEngine
 from .hpmc_ext import State as _State
+from .hpmc_ext import Lattice
 
 
 class State:

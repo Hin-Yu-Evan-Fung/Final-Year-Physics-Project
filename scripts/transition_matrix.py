@@ -1,45 +1,40 @@
 import matplotlib.pyplot as plt
 import numpy as np
 import random
+from collections import deque
+
 
 import hpmc
 from hpmc.utils.lattice import generate_lattice
+from hpmc.sim import Sim, SimConfig
 
-""" 1. Define simulation settings, use same as WL or paper for standard result
-    2. Generate FCC and HCP states
-    3. Create the LSMC engine starting with 0 bias. The engine will collect transition statistics from 
-    the hard sphere moves
-    4. Collect each monte carlo move in the collection matrix over a batch run plotting heatmap and row totals
-    5. Apply tests created on the collection matrix (makes sure the total number of moves matches the entries in the collection matrix)
-    6. Check whether a bias function can be approximated from the matrix, otherwise return error and keep exploring.
-    7. If possible convert the collection matrix into the transition matrix. Check all the rows sum to 1.
-    8. Calculate the stationary probability distribution by calculating the right eigenvector of the transpose of the transition matrix. (need to normalise aswell)
-    9. Calculate and plot the bias using b(M) = lnP(M) + c, plot the bias against M
-    10. Apply the bias and collect another batch, i.e repeat from step 4
-    11. Assess stability of the bias function then freeze the bias once it has converged within a margin of error.
-"""
+"""TMMC-only experiment with progressive bias estimation.
 
-""" Need to have small range of M, start with -2 to 2. Calculate the bias function within this range then grow range
-    Loop:
-        1. same as before run batches, until bias function can be calculated
-        2. Calculate bias function, run again with new bias function
-        3. Loop until you can calculate bias function. 
+Collect unbiased proposal counts while sampling with the current bias. Fit
+log-probability differences on every connected graph of reciprocal transitions.
+Until those graphs connect, their relative offsets and unsampled-bin weights
+are exploration guesses, not measured equilibrium probabilities.
 """
 
 # %% 1. Simulation settings (Standard result at density 0.7778)
 radius = 0.5
-packing_fraction = 0.5
+
+# Match the density conversion used in scripts/run_sim.py.
+reduced_density = 0.7778
+packing_fraction = (
+    reduced_density
+    * np.sqrt(2)
+    * (4.0 / 3.0)
+    * np.pi
+    * radius**3
+)
 
 nx, ny, nz = 6, 6, 6
 
-min_M, max_M = -100, 100
+min_M, max_M = -150, 150
 
-
-# randomise, seed needs to be positive (unsigned)
-#seed = random.randint(0,1000000)
-seed = 67
-
-sweeps_per_batch = 10000
+seed = random.randint(0,10000)
+sweeps_per_batch = 1000
 max_disp = 0.1
 
 
@@ -91,6 +86,8 @@ macrostates = np.arange(min_M,max_M+1)
 
 n_bins = len(macrostates)
 
+engine.set_bias_weights(np.zeros(n_bins, dtype=np.float64))
+
 # Tests the number of attempted moves matches sum of the values in the collection matrix, check values are valid, shape is correct
 
 def test_collection_matrix(collection,expected_attempts):
@@ -122,7 +119,7 @@ def plot_collection(collection):
     axes[0].set_title("Collection matrix")
     fig.colorbar(image, ax=axes[0], label="ln(1 + count)")
 
-    axes[1].plot(macrostates, row_totals)
+    axes[1].plot(macrostates, collection.sum(axis=1))
     axes[1].set_xlabel("Starting macrostate M")
     axes[1].set_ylabel("Recorded attempts")
     axes[1].set_title("Attempts per macrostate")
@@ -132,8 +129,8 @@ def plot_collection(collection):
 
     return 0
 
-# %% Plots the collection matrix as a heatmap
-def plot_collection_heatmap(collection: np.ndarray) -> None:
+# %% Plots a matrix as a heatmap
+def plot_matrix(collection: np.ndarray) -> None:
     fig, ax = plt.subplots(figsize=(6, 5))
 
     image = ax.imshow(
@@ -167,7 +164,6 @@ def run_collection_batch() -> np.ndarray:
     ], dtype=np.float64)
 
 # Calculates the transition matrix from collection, keeps unsampled rows as 0
-
 def calculate_transition_matrix(collection: np.ndarray) -> np.ndarray:
     counts = np.asarray(collection, dtype=np.float64)
 
@@ -197,78 +193,342 @@ def calculate_transition_matrix(collection: np.ndarray) -> np.ndarray:
 
     return T
 
-# need to change this so that instead you can just make the transition matrix regardless of if the rows in the collection matrix is 0
-def calculate_bias(collection) -> np.ndarray:
-    counts = np.asarray(collection,dtype = np.float64)
+def reciprocal_components(counts, min_pair_count=5):
+    """Find connected components using all sufficiently sampled move sizes."""
+    if min_pair_count < 1:
+        raise ValueError("Minimum reciprocal count must be at least one")
 
-    if (counts.ndim != 2 or counts.shape[0] != counts.shape[1] or counts.shape[0] == 0):
-        raise ValueError("Collection matrix must be nonempty and square")
+    reciprocal = (counts >= min_pair_count) & (counts.T >= min_pair_count)
+    np.fill_diagonal(reciprocal, False)
+    visited = np.zeros(len(counts), dtype=bool)
+    components = []
 
-    # Convert collection to transition matrix
-    T = calculate_transition_matrix(collection)
+    for root in range(len(counts)):
+        if visited[root] or not np.any(reciprocal[root]):
+            continue
 
-    # Calculate the eigenvalues and eigenvectors of Transition matrix
-    eigenvalues,eigenvectors = np.linalg.eig(T.T)
+        visited[root] = True
+        pending = [root]
+        members = []
+        while pending:
+            current = pending.pop()
+            members.append(current)
+            for neighbour in np.flatnonzero(reciprocal[current]):
+                if not visited[neighbour]:
+                    visited[neighbour] = True
+                    pending.append(neighbour)
 
-    stationary_count = np.count_nonzero(np.abs(eigenvalues - 1.0) < 1e-10)
+        components.append(np.array(sorted(members), dtype=int))
 
-    if stationary_count != 1:
-        raise RuntimeError(
-            f"Expected one stationary eigenvalue; found {stationary_count}"
+    return reciprocal, components
+
+
+def calculate_bias(
+    collection, previous_bias, previously_estimated, min_pair_count=5
+):
+    """Fit measured bias differences; join disconnected regions provisionally.
+
+    The returned masks describe local support only. Separate components do not
+    have a measured relative offset, even if every bin has a supported weight.
+    """
+    counts = np.asarray(collection, dtype=np.float64)
+    # Validate counts and include ALL proposals in the row denominators.
+    calculate_transition_matrix(counts)
+    row_totals = counts.sum(axis=1)
+    size = len(counts)
+
+    bias = np.array(previous_bias, dtype=np.float64, copy=True)
+    previously_estimated = np.asarray(previously_estimated, dtype=bool)
+    if bias.shape != (size,) or previously_estimated.shape != (size,):
+        raise ValueError("Bias and support mask must match the collection matrix")
+    if not np.all(np.isfinite(bias)):
+        raise ValueError("Previous bias must be finite")
+
+    reciprocal, components = reciprocal_components(counts, min_pair_count)
+    if not components:
+        raise RuntimeError("Waiting for a sufficiently sampled reciprocal pair")
+
+    estimated = np.zeros(size, dtype=bool)
+    local_biases = []
+    edge_i, edge_j = np.where(np.triu(reciprocal, k=1))
+
+    for members in components:
+        in_component = np.zeros(size, dtype=bool)
+        in_component[members] = True
+        selected = in_component[edge_i] & in_component[edge_j]
+        i, j = edge_i[selected], edge_j[selected]
+
+        # Anchor the first member at zero while fitting internal differences.
+        columns = np.full(size, -1, dtype=int)
+        columns[members[1:]] = np.arange(len(members) - 1)
+        A = np.zeros((len(i), len(members) - 1))
+        equations = np.arange(len(i))
+        free_i = columns[i] >= 0
+        free_j = columns[j] >= 0
+        A[equations[free_i], columns[i[free_i]]] = -1.0
+        A[equations[free_j], columns[j[free_j]]] = 1.0
+
+        # b[j] - b[i] = log(T[i,j]) - log(T[j,i]).
+        differences = (
+            np.log(counts[i, j]) - np.log(row_totals[i])
+            - np.log(counts[j, i]) + np.log(row_totals[j])
         )
 
-    # Checks eigenvalues which are very close 1. Need to further test this when increase bounds when multiple eigenvalues are close to 1
-    index = np.argmin(np.abs(eigenvalues - 1)) 
+        # Approximate count-based weighting, not a full uncertainty estimate.
+        weights = np.sqrt(1.0 / (1.0 / counts[i, j] + 1.0 / counts[j, i]))
+        weights /= weights.max()
+        fitted, _, rank, _ = np.linalg.lstsq(
+            A * weights[:, None], differences * weights, rcond=None
+        )
+        if rank != len(members) - 1:
+            raise RuntimeError("Transition fit is numerically rank deficient")
 
-    if abs(eigenvalues[index] - 1) > 1e-10:
-        raise RuntimeError("Could not find stationary eigenvalue")
+        local_bias = np.concatenate(([0.0], fitted))
+        local_biases.append(local_bias)
+        estimated[members] = True
 
-    # Choose probability eigenvector and normalise
-    vector = np.real_if_close(eigenvectors[:,index])
-    total = vector.sum()
+    # Choose one global reference for the first component. Its absolute offset
+    # is arbitrary; only differences within and between regions affect moves.
+    first = components[0]
+    bias[first] = local_biases[0] - local_biases[0].max()
+    aligned = np.zeros(size, dtype=bool)
+    aligned[first] = True
+    remaining = set(range(1, len(components)))
 
-    if not np.isfinite(total) or total == 0:
-        raise RuntimeError("Cannot normalise stationary eigenvector")
-    
-    probabilities = vector / total
+    # EXPLORATION GUESS: join each remaining region to the nearest fitted bin
+    # already placed. Match those two values instead of matching local peaks.
+    # For separated intervals, these are their facing boundaries. This changes
+    # only a component's constant offset, preserving every fitted difference.
+    # It does NOT turn the guessed connection into measured transition data.
+    while remaining:
+        placed = np.flatnonzero(aligned)
+        choices = []
+        for number in sorted(remaining):
+            members = components[number]
+            distances = np.abs(members[:, None] - placed[None, :])
+            local_index, placed_index = np.unravel_index(
+                np.argmin(distances), distances.shape
+            )
+            choices.append((
+                int(distances[local_index, placed_index]),
+                number, int(local_index), int(placed[placed_index]),
+            ))
 
-    if not np.isfinite(total) or total == 0:
-        raise RuntimeError("Cannot normalise stationary eigenvector")
+        _, number, local_index, neighbour = min(choices)
+        members = components[number]
+        offset = bias[neighbour] - local_biases[number][local_index]
+        bias[members] = local_biases[number] + offset
+        aligned[members] = True
+        remaining.remove(number)
 
-    residual = np.linalg.norm(probabilities @ T - probabilities, ord = 1)
+    learned = previously_estimated | estimated
+    # Cumulative counts and a fixed threshold mean measured components persist.
+    # Only bins without local support receive interpolated/flat guesses.
+    provisional = np.flatnonzero(~learned)
+    supported = np.flatnonzero(learned)
+    bias[provisional] = np.interp(provisional, supported, bias[supported])
 
-    if residual > 1e-10:
-        raise RuntimeError("Stationary probabilities failed validation")
+    if not np.all(np.isfinite(bias)):
+        raise RuntimeError("Bias contains invalid values")
+    bias -= bias.max()
+    return bias, estimated, learned
 
-    if np.iscomplexobj(probabilities):
-        raise RuntimeError("Stationary probabilities must be real")
 
-    if (not np.all(np.isfinite(probabilities)) or np.any(probabilities <= 0)):
-        raise RuntimeError("Stationary probabilities must be finite and positive")
-    
-    # Match the engine's exp(-(bias_new - bias_old)) acceptance rule
-    bias = np.log(probabilities)
+def check_convergence(
+    history,
+    reference_index,
+    window=20,
+    tolerance=0.1,
+    min_recent_attempts=100,
+    min_pair_count=5,
+    min_round_trips=2,
+):
+    """Conservative practical checks, not an uncertainty/convergence proof.
 
-    return bias - np.max(bias)
-    
-max_batches = 1000
-bias_updates = 0
+    Each history entry is (counts, bias, fully_connected, round_trips).
+    Checks use a recent window so stale cumulative counts cannot pass them.
+    """
+    if window < 1 or tolerance <= 0 or min_recent_attempts < 1:
+        raise ValueError("Convergence window, tolerance and counts must be positive")
+    if min_round_trips < 1:
+        raise ValueError("At least one recent round trip is required")
+    if len(history) < window + 1:
+        return False, f"collecting convergence history ({len(history)}/{window + 1})"
+
+    recent = list(history)[-(window + 1):]
+    if not all(entry[2] for entry in recent):
+        return False, "full range has not remained connected throughout the window"
+
+    counts = recent[-1][0] - recent[0][0]
+    if np.any(counts < 0):
+        return False, "collection counts were reset; restart convergence history"
+    minimum = float(counts.sum(axis=1).min())
+    if minimum < min_recent_attempts:
+        return False, f"recent minimum attempts/bin = {minimum:.0f} < {min_recent_attempts}"
+
+    _, components = reciprocal_components(counts, min_pair_count)
+    if len(components) != 1 or len(components[0]) != len(counts):
+        return False, "recent reciprocal transitions do not connect the entire range"
+
+    # Compare b(M) - b(reference), not arbitrarily shifted absolute weights.
+    biases = np.stack([entry[1] for entry in recent])
+    if not np.all(np.isfinite(biases)):
+        return False, "nonfinite bias in convergence history"
+    relative = biases - biases[:, reference_index, None]
+    drift = float(np.ptp(relative, axis=0).max())
+    trips = recent[-1][3] - recent[0][3]
+    message = (
+        f"max relative-bias variation = {drift:.4g} (limit {tolerance}), "
+        f"recent sampled round trips = {trips}/{min_round_trips}"
+    )
+    return drift <= tolerance and trips >= min_round_trips, message
+
+
+def observe_round_trip(M, left_threshold, right_threshold, anchor, crossed, trips):
+    """Count left-right-left (or reverse) using batch-end observations.
+
+    Crossings within a batch can be missed, so this is conservative evidence
+    of travel, not an exact count of particle-level lattice switches.
+    """
+    side = -1 if M <= left_threshold else 1 if M >= right_threshold else 0
+    if side:
+        if anchor is None:
+            anchor = side
+        elif side != anchor:
+            crossed = True
+        elif crossed:
+            trips += 1
+            crossed = False
+    return anchor, crossed, trips
+
+
+# %% Main bias-update loop
+max_batches = 1000000
 bias_history = []
-rows_sampled = False
-M_increment = 2
-maximum_M = 100
-# rows = len(collection.sum(axis = 1))
-converged = False
+learned = np.zeros(n_bins, dtype=bool)
 
+# Initial diagnostic settings; agreement across independent runs is still needed.
+convergence_window = 100
+bias_tolerance = 0.1  # Natural-log units relative to M = 0.
+min_recent_attempts = 100
+min_recent_round_trips = 2
+convergence_history = deque(maxlen=convergence_window + 1)
+reference_index = -min_M
+left_threshold = min_M + 0.1 * (max_M - min_M)
+right_threshold = max_M - 0.1 * (max_M - min_M)
+trip_anchor = None
+trip_crossed = False
+round_trips = 0
+convergence_reached = False
 
-# Main loop
-# T = calculate_transition_matrix(collection)
+# Sim manages progress and output; the loop below still controls every move
+# and bias update. Free-energy measurement is disabled during bias training.
+cfg = SimConfig(sweeps_per_batch=sweeps_per_batch, batches=max_batches)
+outdir = f"tmmc_seed_{seed}"
+with Sim(
+    engine, cfg, outdir=outdir,
+    measure_free_energy=False, save_bias_plots=False,
+) as sim:
+    for batch in range(1, max_batches + 1):
+        # Continue from the current states using the current bias.
+        collection = run_collection_batch()
+        sim.record_batch(reference_index, n_particles)
+        sim.update_log(batch)
+        trip_anchor, trip_crossed, round_trips = observe_round_trip(
+            engine.current_M, left_threshold, right_threshold,
+            trip_anchor, trip_crossed, round_trips,
+        )
 
-# sampled = collection.sum(axis=1) > 0
+        # Counts accumulate across batches.
+        expected_attempts = batch * sweeps_per_batch * n_particles
+        test_collection_matrix(collection, expected_attempts)
 
-# assert np.allclose(T[sampled].sum(axis=1), 1.0)
-# assert np.all(T[~sampled] == 0.0)
+        row_totals = collection.sum(axis=1)
+        sampled = np.count_nonzero(row_totals > 0)
 
-# print(f"Sampled rows: {np.count_nonzero(sampled)}/{len(T)}")
+        print(
+            f"Batch {batch}: "
+            f"{sampled}/{n_bins} rows sampled, "
+            f"M = {engine.current_M}"
+        )
+        T = calculate_transition_matrix(collection)
 
-    
+        np.savez_compressed(
+            "tmmc_diagnostics.npz",
+            collection=collection,
+            bias=np.array(engine.bias_weights, copy=True),
+            macrostates=macrostates,
+            batch=batch,
+            current_M=engine.current_M,
+        )
+        try:
+            bias, estimated, learned = calculate_bias(
+                collection,
+                previous_bias=engine.bias_weights,
+                previously_estimated=learned,
+            )
+        except (RuntimeError, np.linalg.LinAlgError) as error:
+            # Keep the previous weights and continue collecting.
+            print(f"Bias unchanged: {error}")
+            convergence_history.clear()
+            continue
+
+        engine.set_bias_weights(bias)
+        bias_history.append(bias.copy())
+
+        _, components = reciprocal_components(collection)
+        print(f"Locally estimated bins: {np.count_nonzero(estimated)}/{n_bins}")
+        for members in components:
+            print(
+                f"  Component: {macrostates[members[0]]} to "
+                f"{macrostates[members[-1]]} ({len(members)} bins)"
+            )
+        if len(components) > 1:
+            print("  Boundary-aligned component offsets are provisional until connecting data arrives")
+        if np.all(estimated) and len(components) == 1:
+            print("  Full range connected; convergence still needs checking")
+
+        print(f"Applied bias update {len(bias_history)}")
+
+        fully_connected = len(components) == 1 and len(components[0]) == n_bins
+        convergence_history.append(
+            (collection.copy(), bias.copy(), fully_connected, round_trips)
+        )
+        convergence_reached, reason = check_convergence(
+            convergence_history,
+            reference_index,
+            window=convergence_window,
+            tolerance=bias_tolerance,
+            min_recent_attempts=min_recent_attempts,
+            min_round_trips=min_recent_round_trips,
+        )
+        print(f"Convergence check: {reason}")
+        if convergence_reached:
+            print("Practical stopping criteria met. Bias frozen; validate separately.")
+            np.savez_compressed(
+            "converged_bias.npz",
+            bias_weights=np.array(engine.bias_weights, copy=True),
+            min_M=min_M,
+            max_M=max_M,
+            radius=radius,
+            packing_fraction=packing_fraction,
+            nx=nx,
+            ny=ny,
+            nz=nz,
+            lattice_a="fcc",
+            lattice_b="hcp",
+            seed=seed,
+            convergence_checks_passed=True,
+            )
+            print("Saved converged_bias.npz")
+            sim.save_bias_plots = True
+            break
+
+print(f"Finished with {len(bias_history)} bias updates")
+if not convergence_reached:
+    print("Run ended without meeting the convergence checks.")
+
+if convergence_reached:
+    print(f"Saved bias plots in {outdir}")
+
+print(f"Seed:{seed}")

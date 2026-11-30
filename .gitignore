@@ -44,6 +44,7 @@
 *.pyi
 
 # folders
+.cache/
 .venv/
 build/
 *__pycache__*
