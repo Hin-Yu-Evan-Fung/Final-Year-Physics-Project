@@ -1,4 +1,5 @@
 import matplotlib.pyplot as plt
+from matplotlib.figure import Figure
 import numpy as np
 import random
 from collections import deque
@@ -7,12 +8,14 @@ from collections import deque
 import hpmc
 from hpmc.utils.lattice import generate_lattice
 from hpmc.sim import Sim, SimConfig
+from hpmc.utils.plot import save_1d_plot
 
 """TMMC-only experiment with progressive bias estimation.
 
-Collect unbiased proposal counts while sampling with the current bias. Fit
-log-probability differences on every connected graph of reciprocal transitions.
-Until those graphs connect, their relative offsets and unsampled-bin weights
+Collect unbiased proposal counts while sampling with the current bias. Use
+local log-probability fits for initial exploration, then the stationary
+eigenvector once the full range connects and the mode can be resolved.
+Until the graphs connect, their relative offsets and unsampled-bin weights
 are exploration guesses, not measured equilibrium probabilities.
 """
 
@@ -221,6 +224,135 @@ def reciprocal_components(counts, min_pair_count=5):
     return reciprocal, components
 
 
+def calculate_eigenvector_candidates(collection, min_pair_count=5):
+    """Return the two modes nearest eigenvalue 1, including ambiguous modes."""
+    counts = np.asarray(collection, dtype=np.float64)
+    T = calculate_transition_matrix(counts)
+    if np.any(counts.sum(axis=1) == 0):
+        raise RuntimeError("Eigenvector calculation needs every row sampled")
+
+    _, components = reciprocal_components(counts, min_pair_count)
+    if len(counts) > 1 and (
+        len(components) != 1 or len(components[0]) != len(counts)
+    ):
+        raise RuntimeError("Eigenvector calculation needs a connected full range")
+
+    eigenvalues, eigenvectors = np.linalg.eig(T.T)
+    if not np.all(np.isfinite(eigenvalues)) or not np.all(np.isfinite(eigenvectors)):
+        raise RuntimeError("Eigensolver returned nonfinite results")
+
+    order = np.argsort(np.abs(eigenvalues - 1.0), kind="stable")[:2]
+    values = eigenvalues[order]
+    vectors = np.array(eigenvectors[:, order], dtype=np.complex128, copy=True)
+    # Give each stored vector unit L1 norm and a reproducible overall phase.
+    # These are eigenmodes, not necessarily positive probability distributions.
+    vectors /= np.abs(vectors).sum(axis=0)
+    for column in range(vectors.shape[1]):
+        largest = vectors[np.argmax(np.abs(vectors[:, column])), column]
+        vectors[:, column] *= np.conj(largest) / abs(largest)
+    residuals = np.sum(np.abs(T.T @ vectors - vectors * values), axis=0)
+    return {
+        "eigenvalues": values,
+        "eigenvectors": vectors,
+        "distances_from_one": np.abs(values - 1.0),
+        "residuals": residuals,
+    }
+
+
+def calculate_eigenvector_bias(collection, min_pair_count=5, candidates=None):
+    """Use a resolved stationary mode; reject ambiguous or unreliable results.
+
+    Optional candidates must come from this same collection matrix. Distances
+    from 1 alone do not establish accuracy: also check positivity, precision
+    and the stationary residual before taking logarithms.
+    """
+    T = calculate_transition_matrix(collection)
+    if candidates is None:
+        candidates = calculate_eigenvector_candidates(collection, min_pair_count)
+    distances = candidates["distances_from_one"]
+    if distances[0] > 1e-10:
+        raise RuntimeError("No eigenvalue sufficiently close to 1")
+    # Require a 100-fold distance separation above a roundoff-scale floor.
+    # This is a conservative numerical check, not statistical uncertainty.
+    roundoff_floor = (
+        100 * np.finfo(float).eps * max(1.0, np.linalg.norm(T.T, ord=np.inf))
+    )
+    if len(distances) > 1 and distances[1] <= max(roundoff_floor, 100 * distances[0]):
+        raise RuntimeError(
+            "Two eigenvalues remain numerically indistinguishable near 1; "
+            "keeping the previous bias and collecting more"
+        )
+    vector = candidates["eigenvectors"][:, 0]
+    if np.max(np.abs(vector.imag)) > 1e-10:
+        raise RuntimeError("Stationary eigenvector has a significant imaginary part")
+    vector = vector.real
+    total = vector.sum()
+    if not np.isfinite(total) or abs(total) <= np.finfo(float).eps * np.abs(vector).sum():
+        raise RuntimeError("Cannot normalize the stationary eigenvector")
+
+    # Normalization also removes the eigenvector's arbitrary overall sign.
+    probabilities = vector / total
+    if np.any(probabilities <= 0):
+        raise RuntimeError("Stationary probabilities are not strictly positive")
+    precision_floor = 100 * np.finfo(float).eps * probabilities.max()
+    if probabilities.min() <= precision_floor:
+        raise RuntimeError(
+            "Smallest stationary probabilities are too close to numerical precision "
+            "for a reliable logarithm"
+        )
+
+    residual = float(np.linalg.norm(T.T @ probabilities - probabilities, ord=1))
+    if not np.isfinite(residual) or residual > 1e-10:
+        raise RuntimeError(f"Stationary eigenvector residual is too large: {residual:.3g}")
+
+    eigen_bias = np.log(probabilities)
+    eigen_bias -= eigen_bias.max()
+    return eigen_bias, probabilities, candidates["eigenvalues"][0], residual
+
+
+def save_eigenvector_plots(history, macrostates, outdir, applied_bias):
+    """Save training diagnostics, even when neither candidate can be applied."""
+    batches = np.array([entry[0] for entry in history])
+    distances = np.stack([entry[1]["distances_from_one"] for entry in history])
+    latest = history[-1][1]
+
+    fig = Figure(figsize=(8, 4))
+    ax = fig.subplots()
+    for column in range(distances.shape[1]):
+        ax.plot(batches, distances[:, column], label=f"Candidate {column + 1}")
+    # Unlike a log scale, symlog also displays distances rounded to exactly 0.
+    ax.set_yscale("symlog", linthresh=np.finfo(float).eps)
+    ax.set_xlabel("Batch")
+    ax.set_ylabel(r"$|\lambda - 1|$")
+    ax.set_title("Eigenvalues ranked by distance from 1 at each checkpoint")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(f"{outdir}/eigenvalue_distances.png", dpi=150)
+
+    fig = Figure(figsize=(8, 6))
+    axes = fig.subplots(2, 1, sharex=True)
+    for column in range(latest["eigenvectors"].shape[1]):
+        vector = latest["eigenvectors"][:, column]
+        axes[0].plot(macrostates, vector.real, label=f"Candidate {column + 1}")
+        axes[1].plot(macrostates, vector.imag, label=f"Candidate {column + 1}")
+    axes[0].set_title(f"Candidate eigenvectors at batch {batches[-1]} (unit L1 norm)")
+    axes[0].set_ylabel("Real component")
+    axes[1].set_ylabel("Imaginary component")
+    axes[1].set_xlabel("Macrostate M")
+    for ax in axes:
+        ax.legend()
+        ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(f"{outdir}/eigenvector_candidates.png", dpi=150)
+
+    save_1d_plot(
+        macrostates, applied_bias, f"{outdir}/current_applied_bias.png",
+        "Current applied bias (training diagnostic)", "Macrostate M", "Bias",
+        grid=True,
+    )
+
+
 def calculate_bias(
     collection, previous_bias, previously_estimated, min_pair_count=5
 ):
@@ -337,7 +469,7 @@ def check_convergence(
     reference_index,
     window=20,
     tolerance=0.1,
-    min_recent_attempts=100,
+    min_recent_attempts=20,
     min_pair_count=5,
     min_round_trips=2,
 ):
@@ -401,15 +533,15 @@ def observe_round_trip(M, left_threshold, right_threshold, anchor, crossed, trip
 
 
 # %% Main bias-update loop
-max_batches = 1000000
+max_batches = 2000
 bias_history = []
 learned = np.zeros(n_bins, dtype=bool)
 
 # Initial diagnostic settings; agreement across independent runs is still needed.
-convergence_window = 100
-bias_tolerance = 0.1  # Natural-log units relative to M = 0.
-min_recent_attempts = 100
-min_recent_round_trips = 2
+convergence_window = 200
+bias_tolerance = 0.02 # Natural-log units relative to M = 0.
+min_recent_attempts = 500
+min_recent_round_trips = 6
 convergence_history = deque(maxlen=convergence_window + 1)
 reference_index = -min_M
 left_threshold = min_M + 0.1 * (max_M - min_M)
@@ -418,6 +550,8 @@ trip_anchor = None
 trip_crossed = False
 round_trips = 0
 convergence_reached = False
+eigenvector_check_interval = 100  # Save candidate history every 100 batches.
+eigenvector_history = []
 
 # Sim manages progress and output; the loop below still controls every move
 # and bias update. Free-energy measurement is disabled during bias training.
@@ -459,12 +593,47 @@ with Sim(
             batch=batch,
             M=engine.M,
         )
+        _, components = reciprocal_components(collection)
+        fully_connected = len(components) == 1 and len(components[0]) == n_bins
         try:
-            bias, estimated, learned = calculate_bias(
-                collection,
-                previous_bias=engine.bias_weights,
-                previously_estimated=learned,
-            )
+            if fully_connected:
+                candidates = calculate_eigenvector_candidates(collection)
+                if batch % eigenvector_check_interval == 0 or not eigenvector_history:
+                    eigenvector_history.append((batch, candidates))
+                    # Candidates are ranked anew by distance from 1 at each
+                    # checkpoint; column labels do not track a persistent mode.
+                    np.savez_compressed(
+                        f"{outdir}/eigenvector_candidates.npz",
+                        macrostates=macrostates,
+                        batches=np.array([entry[0] for entry in eigenvector_history]),
+                        **{
+                            key: np.stack([entry[1][key] for entry in eigenvector_history])
+                            for key in candidates
+                        },
+                    )
+                    save_eigenvector_plots(
+                        eigenvector_history, macrostates, outdir,
+                        np.array(engine.bias_weights, copy=True),
+                    )
+                    print(
+                        "Stored eigenvector candidates: "
+                        f"distances from 1 = {candidates['distances_from_one']}, "
+                        f"residuals = {candidates['residuals']}"
+                    )
+                bias, eigen_probabilities, eigenvalue, residual = (
+                    calculate_eigenvector_bias(collection, candidates=candidates)
+                )
+                estimated = np.ones(n_bins, dtype=bool)
+                learned |= estimated
+                bias_method = "stationary eigenvector"
+                print(f"Eigenvalue = {eigenvalue}; stationary residual = {residual:.3g}")
+            else:
+                bias, estimated, learned = calculate_bias(
+                    collection,
+                    previous_bias=engine.bias_weights,
+                    previously_estimated=learned,
+                )
+                bias_method = "least-squares exploration"
         except (RuntimeError, np.linalg.LinAlgError) as error:
             # Keep the previous weights and continue collecting.
             print(f"Bias unchanged: {error}")
@@ -474,7 +643,6 @@ with Sim(
         engine.set_bias_weights(bias)
         bias_history.append(bias.copy())
 
-        _, components = reciprocal_components(collection)
         print(f"Locally estimated bins: {np.count_nonzero(estimated)}/{n_bins}")
         for members in components:
             print(
@@ -486,9 +654,8 @@ with Sim(
         if np.all(estimated) and len(components) == 1:
             print("  Full range connected; convergence still needs checking")
 
-        print(f"Applied bias update {len(bias_history)}")
+        print(f"Applied bias update {len(bias_history)} ({bias_method})")
 
-        fully_connected = len(components) == 1 and len(components[0]) == n_bins
         convergence_history.append(
             (collection.copy(), bias.copy(), fully_connected, round_trips)
         )
@@ -517,6 +684,7 @@ with Sim(
             lattice_b="hcp",
             seed=seed,
             convergence_checks_passed=True,
+            bias_method=bias_method,
             )
             print("Saved converged_bias.npz")
             sim.save_bias_plots = True
