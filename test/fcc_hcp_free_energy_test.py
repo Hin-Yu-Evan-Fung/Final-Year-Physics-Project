@@ -1,3 +1,4 @@
+import argparse
 import numpy as np
 import matplotlib.pyplot as plt
 
@@ -5,10 +6,9 @@ import hpmc
 from hpmc.utils.lattice import generate_lattice
 
 
-def main():
+def main(bias_file="converged_bias.npz", results_file="fcc_hcp_6x6x6_results.npz"):
     """Run the production entropy calculation using a locally saved bias."""
     # Load the fixed bias and the system it was trained for.
-    bias_file = "converged_bias.npz"
     with np.load(bias_file) as saved:
         bias = np.array(saved["bias_weights"], dtype=np.float64, copy=True)
         min_M = int(saved["min_M"])
@@ -93,7 +93,7 @@ def main():
         return maximum + np.log(np.exp(terms - maximum).sum())
 
 
-    production_sweeps = 100_000_00
+    production_sweeps = 100_000_000
     sample_interval = 1000
     phase_changes = 0
     previous_phase = None
@@ -148,7 +148,7 @@ def main():
     print(f"ΔS_HCP−FCC / (N k_B) = {delta_s_over_kB:.8g}")
 
     np.savez_compressed(
-        "fcc_hcp_6x6x6_results.npz",
+        results_file,
         histogram=histogram,
         bias_weights=bias,
         min_M=min_M,
@@ -177,6 +177,7 @@ def main():
     ax.axhspan(130, 136, color="grey", alpha=0.2)
     ax.set_xlabel("Production sweeps (after equilibration)")
     ax.set_ylabel(r"$10^5(S_{\mathrm{FCC}}-S_{\mathrm{HCP}})/(N k_B)$")
+    ax.set_ylim(0,300)
     ax.set_title("Running FCC–HCP entropy difference")
     ax.legend()
     ax.grid(alpha=0.3)
@@ -185,4 +186,8 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    parser = argparse.ArgumentParser(description="Measure entropy using a fixed saved bias.")
+    parser.add_argument("--bias-file", default="converged_bias.npz")
+    parser.add_argument("--results-file", default="fcc_hcp_6x6x6_results.npz")
+    args = parser.parse_args()
+    main(bias_file=args.bias_file, results_file=args.results_file)

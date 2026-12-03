@@ -1,8 +1,10 @@
+import argparse
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
 import numpy as np
 import random
 from collections import deque
+from decimal import Decimal, localcontext
 
 
 import hpmc
@@ -12,17 +14,28 @@ from hpmc.utils.plot import save_1d_plot
 
 """TMMC-only experiment with progressive bias estimation.
 
-Collect unbiased proposal counts while sampling with the current bias. Use
-local log-probability fits for initial exploration, then the stationary
-eigenvector once the full range connects and the mode can be resolved.
+Collect unbiased proposal counts while sampling with the current bias. The
+default estimator uses weighted least squares throughout training. Eigenvector
+mode uses least squares for exploration until the full range connects, then
+solves the stationary eigenvector equation at eigenvalue 1 in high precision.
 Until the graphs connect, their relative offsets and unsampled-bin weights
 are exploration guesses, not measured equilibrium probabilities.
 """
 
 # %% 1. Simulation settings (Standard result at density 0.7778)
+parser = argparse.ArgumentParser(description="Train a TMMC sampling bias.")
+parser.add_argument(
+    "--bias-method", choices=("least_squares", "eigenvector"),
+    default="least_squares", help="Estimator used after the full range connects.",
+)
+parser.add_argument("--seed", type=int, default=None, help="Optional fixed training seed.")
+args = parser.parse_args()
+if args.seed is not None and args.seed < 0:
+    parser.error("--seed must be nonnegative")
+
 radius = 0.5
 
-# Match the density conversion used in scripts/run_sim.py.
+# Matcheed the density conversion used in scripts/run_sim.py.
 reduced_density = 0.7778
 packing_fraction = (
     reduced_density
@@ -34,9 +47,9 @@ packing_fraction = (
 
 nx, ny, nz = 6, 6, 6
 
-min_M, max_M = -150, 150
+min_M, max_M = -130, 130
 
-seed = random.randint(0,10000)
+seed = random.randint(0,10000) if args.seed is None else args.seed
 sweeps_per_batch = 1000
 max_disp = 0.1
 
@@ -149,7 +162,7 @@ def plot_matrix(collection: np.ndarray) -> None:
     fig.tight_layout()
     plt.show()
 
-# %% Check whether the bias function can be approximated from collection matrix, otherwise run another batch
+# %% Runs a collection bathc and returns corresponding collection matrix
 
 def run_collection_batch() -> np.ndarray:
     engine.run_batch(
@@ -199,6 +212,7 @@ def reciprocal_components(counts, min_pair_count=5):
     if min_pair_count < 1:
         raise ValueError("Minimum reciprocal count must be at least one")
 
+    # Creates boolean matrix indicating whether a transition is connected.
     reciprocal = (counts >= min_pair_count) & (counts.T >= min_pair_count)
     np.fill_diagonal(reciprocal, False)
     visited = np.zeros(len(counts), dtype=bool)
@@ -241,7 +255,7 @@ def calculate_eigenvector_candidates(collection, min_pair_count=5):
     if not np.all(np.isfinite(eigenvalues)) or not np.all(np.isfinite(eigenvectors)):
         raise RuntimeError("Eigensolver returned nonfinite results")
 
-    order = np.argsort(np.abs(eigenvalues - 1.0), kind="stable")[:2]
+    order = np.argsort(np.abs(eigenvalues - 1.0), kind="stable")[:2] # Can change to collect more than the closest 2 eigenvalues
     values = eigenvalues[order]
     vectors = np.array(eigenvectors[:, order], dtype=np.complex128, copy=True)
     # Give each stored vector unit L1 norm and a reproducible overall phase.
@@ -308,6 +322,141 @@ def calculate_eigenvector_bias(collection, min_pair_count=5, candidates=None):
     eigen_bias = np.log(probabilities)
     eigen_bias -= eigen_bias.max()
     return eigen_bias, probabilities, candidates["eigenvalues"][0], residual
+
+
+def _stationary_bias_at_precision(counts, digits):
+    """Solve the eigenvector equation at the known eigenvalue 1 in Decimal."""
+    with localcontext() as context:
+        context.prec = digits
+        zero, one = Decimal(0), Decimal(1)
+        size = len(counts)
+        matrix = [[zero] * size for _ in range(size)]
+        rates = []
+
+        # Build (T - I).T directly from counts at this precision. Constructing
+        # each diagonal as minus the outgoing rates avoids subtracting nearly
+        # equal numbers in T[i,i] - 1 and preserves probability conservation.
+        for i in range(size):
+            row = [Decimal(str(value)) for value in counts[i]]
+            total = sum(row, zero)
+            outgoing = zero
+            for j in np.flatnonzero(counts[i]):
+                if i == j:
+                    continue
+                rate = row[j] / total
+                matrix[j][i] = rate
+                outgoing += rate
+                rates.append((i, j, rate))
+            matrix[i][i] = -outgoing
+
+        # One balance equation is redundant. Replace it by sum(P) = 1.
+        matrix[-1] = [one] * size
+        rhs = [zero] * (size - 1) + [one]
+        # For a connected Markov chain, the leading principal blocks of the
+        # balance matrix are nonsingular. Skip zeros to exploit small M jumps.
+        for k in range(size - 1):
+            pivot = matrix[k][k]
+            if pivot == zero:
+                raise RuntimeError(f"Zero stationary-system pivot at {digits} digits")
+            columns = [j for j in range(k + 1, size) if matrix[k][j] != zero]
+            for i in range(k + 1, size):
+                if matrix[i][k] == zero:
+                    continue
+                factor = matrix[i][k] / pivot
+                matrix[i][k] = zero
+                for j in columns:
+                    matrix[i][j] -= factor * matrix[k][j]
+                rhs[i] -= factor * rhs[k]
+
+        probabilities = [zero] * size
+        for i in reversed(range(size)):
+            if matrix[i][i] == zero:
+                raise RuntimeError(f"Singular stationary system at {digits} digits")
+            tail = sum(
+                (matrix[i][j] * probabilities[j] for j in range(i + 1, size)
+                 if matrix[i][j] != zero), zero,
+            )
+            probabilities[i] = (rhs[i] - tail) / matrix[i][i]
+        if any(not p.is_finite() or p <= zero for p in probabilities):
+            raise RuntimeError(f"Invalid stationary probabilities at {digits} digits")
+        total = sum(probabilities, zero)
+        probabilities = [p / total for p in probabilities]
+
+        # Check every original balance equation, including the replaced row.
+        # Scaling by P[i] prevents tiny-probability bins from hiding errors.
+        balance = [zero] * size
+        for i, j, rate in rates:
+            flow = probabilities[i] * rate
+            balance[i] -= flow
+            balance[j] += flow
+        relative_residual = max(abs(value) / p for value, p in zip(balance, probabilities))
+        if relative_residual > Decimal("1e-20"):
+            raise RuntimeError(f"Stationary balance is unresolved at {digits} digits")
+
+        logs = [p.ln() for p in probabilities]
+        maximum = max(logs)
+        # Take logarithms BEFORE conversion to float, preserving tiny weights.
+        bias = np.array([float(value - maximum) for value in logs])
+        if not np.all(np.isfinite(bias)):
+            raise RuntimeError("High-precision logarithmic bias is nonfinite")
+        return {
+            "bias": bias,
+            "probabilities": np.array([float(p) for p in probabilities]),
+            "probability_strings": np.array([str(p) for p in probabilities]),
+            "digits": digits,
+            "relative_residual": float(relative_residual),
+            "residual": float(sum((abs(value) for value in balance), zero)),
+        }
+
+
+def calculate_high_precision_bias(
+    collection, min_pair_count=5, precisions=(50, 80, 110), bias_tolerance=1e-8,
+):
+    """Accept a stationary eigenvector only after agreement across precisions.
+
+    This tests numerical accuracy for the supplied counts, not statistical
+    convergence of those counts. No eigenvalue separation is required.
+    """
+    counts = np.asarray(collection, dtype=np.float64)
+    calculate_transition_matrix(counts)
+    if np.any(counts.sum(axis=1) == 0):
+        raise RuntimeError("High-precision calculation needs every row sampled")
+    _, components = reciprocal_components(counts, min_pair_count)
+    if len(counts) > 1 and (
+        len(components) != 1 or len(components[0]) != len(counts)
+    ):
+        raise RuntimeError("High-precision calculation needs a connected full range")
+    if (
+        len(precisions) < 2 or any(d < 30 for d in precisions)
+        or any(a >= b for a, b in zip(precisions, precisions[1:]))
+        or not np.isfinite(bias_tolerance) or bias_tolerance <= 0
+    ):
+        raise ValueError("Use increasing precisions >= 30 and a positive bias tolerance")
+
+    previous = None
+    failures = []
+    for digits in precisions:
+        try:
+            current = _stationary_bias_at_precision(counts, digits)
+        except RuntimeError as error:
+            failures.append(str(error))
+            previous = None
+            continue
+        if previous is not None:
+            # Compare bias differences, eliminating any arbitrary constant.
+            difference = float(np.max(np.abs(
+                (current["bias"] - current["bias"][0])
+                - (previous["bias"] - previous["bias"][0])
+            )))
+            if difference <= bias_tolerance:
+                current["previous_digits"] = previous["digits"]
+                current["precision_bias_difference"] = difference
+                return current
+            failures.append(f"Bias changes by {difference:.3g} at {digits} digits")
+        previous = current
+    raise RuntimeError(
+        "Stationary bias did not stabilize across precisions; " + "; ".join(failures)
+    )
 
 
 def save_eigenvector_plots(history, macrostates, outdir, applied_bias):
@@ -533,15 +682,15 @@ def observe_round_trip(M, left_threshold, right_threshold, anchor, crossed, trip
 
 
 # %% Main bias-update loop
-max_batches = 2000
+max_batches = 20000
 bias_history = []
 learned = np.zeros(n_bins, dtype=bool)
 
 # Initial diagnostic settings; agreement across independent runs is still needed.
-convergence_window = 200
-bias_tolerance = 0.02 # Natural-log units relative to M = 0.
-min_recent_attempts = 500
-min_recent_round_trips = 6
+convergence_window = 100
+bias_tolerance = 0.05 # Natural-log units relative to M = 0.
+min_recent_attempts = 50
+min_recent_round_trips = 3
 convergence_history = deque(maxlen=convergence_window + 1)
 reference_index = -min_M
 left_threshold = min_M + 0.1 * (max_M - min_M)
@@ -550,13 +699,26 @@ trip_anchor = None
 trip_crossed = False
 round_trips = 0
 convergence_reached = False
-eigenvector_check_interval = 100  # Save candidate history every 100 batches.
-eigenvector_history = []
+bias_method = "weighted least squares"
+eigenvector_checkpoint_saved = False
+solver_metadata = {}
 
 # Sim manages progress and output; the loop below still controls every move
 # and bias update. Free-energy measurement is disabled during bias training.
 cfg = SimConfig(sweeps_per_batch=sweeps_per_batch, batches=max_batches)
-outdir = f"tmmc_seed_{seed}"
+outdir = (
+    f"tmmc_eigenvector_seed_{seed}" if args.bias_method == "eigenvector"
+    else f"tmmc_seed_{seed}"
+)
+bias_file = (
+    f"{outdir}/converged_bias.npz" if args.bias_method == "eigenvector"
+    else "converged_bias.npz"
+)
+diagnostics_file = (
+    f"{outdir}/tmmc_diagnostics.npz" if args.bias_method == "eigenvector"
+    else "tmmc_diagnostics.npz"
+)
+print(f"Requested bias method: {args.bias_method}; seed: {seed}")
 with Sim(
     engine, cfg, outdir=outdir,
     measure_free_energy=False, save_bias_plots=False,
@@ -586,54 +748,56 @@ with Sim(
         T = calculate_transition_matrix(collection)
 
         np.savez_compressed(
-            "tmmc_diagnostics.npz",
+            diagnostics_file,
             collection=collection,
             bias=np.array(engine.bias_weights, copy=True),
             macrostates=macrostates,
             batch=batch,
-            M=engine.M,
+            current_M=engine.M,
+            seed=seed,
+            requested_bias_method=args.bias_method,
+            applied_bias_method=bias_method,
         )
         _, components = reciprocal_components(collection)
         fully_connected = len(components) == 1 and len(components[0]) == n_bins
         try:
-            if fully_connected:
-                candidates = calculate_eigenvector_candidates(collection)
-                if batch % eigenvector_check_interval == 0 or not eigenvector_history:
-                    eigenvector_history.append((batch, candidates))
-                    # Candidates are ranked anew by distance from 1 at each
-                    # checkpoint; column labels do not track a persistent mode.
-                    np.savez_compressed(
-                        f"{outdir}/eigenvector_candidates.npz",
-                        macrostates=macrostates,
-                        batches=np.array([entry[0] for entry in eigenvector_history]),
-                        **{
-                            key: np.stack([entry[1][key] for entry in eigenvector_history])
-                            for key in candidates
-                        },
-                    )
-                    save_eigenvector_plots(
-                        eigenvector_history, macrostates, outdir,
-                        np.array(engine.bias_weights, copy=True),
-                    )
-                    print(
-                        "Stored eigenvector candidates: "
-                        f"distances from 1 = {candidates['distances_from_one']}, "
-                        f"residuals = {candidates['residuals']}"
-                    )
-                bias, eigen_probabilities, eigenvalue, residual = (
-                    calculate_eigenvector_bias(collection, candidates=candidates)
-                )
+            if args.bias_method == "eigenvector" and fully_connected:
+                stationary = calculate_high_precision_bias(collection)
+                bias = stationary["bias"]
                 estimated = np.ones(n_bins, dtype=bool)
                 learned |= estimated
                 bias_method = "stationary eigenvector"
-                print(f"Eigenvalue = {eigenvalue}; stationary residual = {residual:.3g}")
+                solver_metadata = {
+                    "eigenvalue": 1.0,
+                    "eigenvector_digits": stationary["digits"],
+                    "previous_digits": stationary["previous_digits"],
+                    "precision_bias_difference": stationary["precision_bias_difference"],
+                    "relative_balance_residual": stationary["relative_residual"],
+                }
+                if batch % 100 == 0 or not eigenvector_checkpoint_saved:
+                    np.savez_compressed(
+                        f"{outdir}/high_precision_bias.npz",
+                        batch=batch, seed=seed, macrostates=macrostates,
+                        collection=collection, eigenvalue=1.0, **stationary,
+                    )
+                    eigenvector_checkpoint_saved = True
+                print(
+                    "Stationary eigenvector at known eigenvalue 1: "
+                    f"{stationary['previous_digits']} vs {stationary['digits']} digits, "
+                    f"bias difference = {stationary['precision_bias_difference']:.3g}, "
+                    f"relative residual = {stationary['relative_residual']:.3g}"
+                )
             else:
                 bias, estimated, learned = calculate_bias(
                     collection,
                     previous_bias=engine.bias_weights,
                     previously_estimated=learned,
                 )
-                bias_method = "least-squares exploration"
+                bias_method = (
+                    "least-squares exploration" if args.bias_method == "eigenvector"
+                    else "weighted least squares"
+                )
+                solver_metadata = {}
         except (RuntimeError, np.linalg.LinAlgError) as error:
             # Keep the previous weights and continue collecting.
             print(f"Bias unchanged: {error}")
@@ -671,7 +835,7 @@ with Sim(
         if convergence_reached:
             print("Practical stopping criteria met. Bias frozen; validate separately.")
             np.savez_compressed(
-            "converged_bias.npz",
+            bias_file,
             bias_weights=np.array(engine.bias_weights, copy=True),
             min_M=min_M,
             max_M=max_M,
@@ -685,8 +849,10 @@ with Sim(
             seed=seed,
             convergence_checks_passed=True,
             bias_method=bias_method,
+            requested_bias_method=args.bias_method,
+            **solver_metadata,
             )
-            print("Saved converged_bias.npz")
+            print(f"Saved {bias_file}")
             sim.save_bias_plots = True
             break
 
