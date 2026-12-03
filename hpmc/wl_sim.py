@@ -12,6 +12,7 @@ from hpmc.utils.math import calculate_free_energy
 @dataclass
 class WLSimConfig:
     initial_ln_f: float = 1.0
+    target_ln_f: float = 1.0e-8
     flatness_tolerance: float = 0.2
     stage_reduction_factor: float = 0.5
 
@@ -34,21 +35,17 @@ class WLSim:
         self.lsmc.wl_ln_f = self.config.initial_ln_f
         self.delta_F = 0.0 if measure_free_energy else float("nan")
         self.delta_F_hist: list[float] = []
-        self.total_visit_counts = np.zeros_like(
-            self.lsmc.visit_counts, dtype=np.uint64
-        )
         self.batches_executed = 0
+        self.production_batches_executed = 0
 
-    def is_visit_counts_flat(self, tolerance: float | None = None) -> bool:
+    def _visit_counts_are_flat(self) -> bool:
         """Check that all bins are visited and close to the mean count."""
-        tolerance = (
-            self.config.flatness_tolerance if tolerance is None else tolerance
-        )
         counts = self.lsmc.visit_counts
         min_val = np.min(counts)
         if min_val <= 0:
             return False
         avg_val = np.mean(counts)
+        tolerance = self.config.flatness_tolerance
         return bool(
             (min_val > (1.0 - tolerance) * avg_val)
             and (np.max(counts) < (1.0 + tolerance) * avg_val)
@@ -59,28 +56,46 @@ class WLSim:
         weights = self.lsmc.bias_weights
         self.lsmc.set_bias_weights(weights - np.max(weights))
 
-    def record_batch(self, m_off: int, n_particles: int) -> None:
-        """Record free-energy data for a completed batch, when enabled."""
+    def record_training_batch(self) -> None:
+        """Record a completed adaptive WL batch."""
+        self.batches_executed += 1
+
+    def record_production_batch(self, m_off: int, n_particles: int) -> None:
+        """Record a completed fixed-bias batch and its free-energy estimate."""
+        self.batches_executed += 1
+        self.production_batches_executed += 1
         if self.measure_free_energy:
-            counts = self.total_visit_counts + self.lsmc.visit_counts
+            counts = self.lsmc.visit_counts
             if np.min(counts) > 0:
                 self.delta_F = calculate_free_energy(
                     counts, self.lsmc.bias_weights, m_off, n_particles
                 )
             self.delta_F_hist.append(self.delta_F)
 
-        self.batches_executed += 1
+    def advanced(self) -> bool:
+        """Test if we can advance to the next wl_ln_f"""
+        if not self._visit_counts_are_flat():
+            return False
 
-    def advance_wl_stage(self, factor: float | None = None) -> None:
-        """Reduce the modification factor and reset stage visit counts."""
-        factor = (
-            self.config.stage_reduction_factor if factor is None else factor
-        )
-        self.lsmc.wl_ln_f *= factor
-        self.total_visit_counts += self.lsmc.visit_counts
+        self.lsmc.wl_ln_f *= self.config.stage_reduction_factor
         self.lsmc.reset_visit_counts()
+        return True
 
-    def status(self) -> str:
+    def fix_bias(self) -> None:
+        """Freeze the normalized WL bias and begin production sampling."""
+        self.normalize_bias_weights()
+        self.lsmc.wl_ln_f = 0.0
+        self.lsmc.reset_visit_counts()
+        self.delta_F = 0.0 if self.measure_free_energy else float("nan")
+        self.delta_F_hist.clear()
+        self.production_batches_executed = 0
+
+    def status(self, bias_fixed: bool) -> str:
+        if bias_fixed:
+            status = f"production, target ln(f)={self.config.target_ln_f:.10f}"
+            if self.measure_free_energy:
+                status += f", dF={self.delta_F:.6f}"
+            return status
         if self.measure_free_energy:
             return f"ln(f)={self.lsmc.wl_ln_f:.10f}, dF={self.delta_F:.6f}"
         return f"ln(f)={self.lsmc.wl_ln_f:.10f}"
@@ -90,14 +105,12 @@ class WLSim:
         np.savez_compressed(
             Path(outdir) / "results.npz",
             wl_ln_f=self.lsmc.wl_ln_f,
+            target_ln_f=self.config.target_ln_f,
             delta_F=self.delta_F,
             delta_F_hist=np.array(self.delta_F_hist),
             bias_weights=np.array(self.lsmc.bias_weights),
-            total_visit_counts=np.array(
-                self.total_visit_counts
-                if self.measure_free_energy
-                else self.lsmc.visit_counts
-            ),
+            total_visit_counts=np.array(self.lsmc.visit_counts),
             batches_executed=self.batches_executed,
+            production_batches_executed=self.production_batches_executed,
             free_energy_recorded=self.measure_free_energy,
         )

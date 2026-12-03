@@ -17,13 +17,13 @@
     "max_m": 150,
     "max_disp": 0.1,
     "initial_ln_f": 1.0,
-    "batches": 50000,
+    "training_batches": 30000,
+    "production_batches": 50000,
     "sweeps_per_batch": 1000
   },
   "output": {
     "print_int": 10,
     "sample_int": 500,
-    "plot_from": 2000,
     "e_scale": 100000.0,
     "min_e": -500.0,
     "max_e": 500.0,

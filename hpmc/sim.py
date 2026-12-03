@@ -15,9 +15,13 @@ from rich.progress import (
 
 @dataclass
 class SimConfig:
-    # Batch config
     sweeps_per_batch: int = 1_000
-    batches: int = 50_000
+    training_batches: int = 30_000
+    production_batches: int = 50_000
+
+    @property
+    def total_batches(self) -> int:
+        return self.training_batches + self.production_batches
 
 
 @dataclass
@@ -114,6 +118,15 @@ class SimProgress:
             or self.batches_completed == self.total_batches
         ):
             self._print_status()
+
+    def set_total(self, total_batches: int) -> None:
+        """Adjust the batch total when a run ends early."""
+        if total_batches < self.batches_completed:
+            raise ValueError("total_batches cannot be less than batches_completed")
+        self.total_batches = total_batches
+        if self._progress is not None:
+            assert self._task_id is not None, "TaskID has to be defined"
+            self._progress.update(self._task_id, total=total_batches)
 
     def _print_status(self) -> None:
         message = (
