@@ -1,3 +1,4 @@
+import os
 import matplotlib.pyplot as plt
 import numpy as np
 import random
@@ -6,7 +7,8 @@ from collections import deque
 
 import hpmc
 from hpmc.utils.lattice import generate_lattice
-from hpmc.sim import Sim, SimConfig
+from hpmc.sim import SimConfig, SimProgress
+from hpmc.utils.plot import save_1d_plot
 
 """TMMC-only experiment with progressive bias estimation.
 
@@ -419,19 +421,23 @@ trip_crossed = False
 round_trips = 0
 convergence_reached = False
 
-# Sim manages progress and output; the loop below still controls every move
-# and bias update. Free-energy measurement is disabled during bias training.
-cfg = SimConfig(sweeps_per_batch=sweeps_per_batch, batches=max_batches)
+# The loop controls the TMMC updates; SimProgress only reports run progress.
+cfg = SimConfig(
+    sweeps_per_batch=sweeps_per_batch,
+    training_batches=max_batches,
+    production_batches=0,
+)
 outdir = f"tmmc_seed_{seed}"
-with Sim(
-    engine, cfg, outdir=outdir,
-    measure_free_energy=False, save_bias_plots=False,
-) as sim:
+os.makedirs(outdir, exist_ok=True)
+with SimProgress(
+    total_batches=cfg.total_batches,
+    label="TMMC training",
+    print_interval=10,
+) as progress:
     for batch in range(1, max_batches + 1):
         # Continue from the current states using the current bias.
         collection = run_collection_batch()
-        sim.record_batch(reference_index, n_particles)
-        sim.update_log(batch)
+        progress.advance(status=f"M={engine.M}")
         trip_anchor, trip_crossed, round_trips = observe_round_trip(
             engine.M, left_threshold, right_threshold,
             trip_anchor, trip_crossed, round_trips,
@@ -519,8 +525,28 @@ with Sim(
             convergence_checks_passed=True,
             )
             print("Saved converged_bias.npz")
-            sim.save_bias_plots = True
             break
+
+if convergence_reached:
+    m_axis = np.arange(min_M, max_M + 1, dtype=np.int32)
+    save_1d_plot(
+        m_axis,
+        np.array(engine.bias_weights),
+        f"{outdir}/final_bias.png",
+        "Sampling bias",
+        "Overlap parameter M",
+        "Bias",
+        xlim=(min_M, max_M),
+    )
+    save_1d_plot(
+        m_axis,
+        np.exp(engine.bias_weights),
+        f"{outdir}/final_bias_exp.png",
+        "Exponentiated sampling bias",
+        "Overlap parameter M",
+        "Exp(Bias)",
+        xlim=(min_M, max_M),
+    )
 
 print(f"Finished with {len(bias_history)} bias updates")
 if not convergence_reached:
