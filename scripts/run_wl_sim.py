@@ -9,9 +9,10 @@ from rich.console import Console
 from rich.table import Table
 
 import hpmc
+from hpmc.hpmc_ext import LSMCEngine
 from hpmc.sim import LSMCConfig, SimConfig, SimProgress
-from hpmc.utils.plot import save_1d_plot
 from hpmc.sphere_sim import LatticeConfig, SystemConfig, build_sphere_state
+from hpmc.utils.plot import save_1d_plot
 from hpmc.wl_sim import WLSim, WLSimConfig
 
 
@@ -45,16 +46,18 @@ class Config:
             lattice_1=LatticeConfig(**raw["lattice_1"]),
             lattice_2=LatticeConfig(**raw["lattice_2"]),
             simulation=SimConfig(
-                sweeps_per_batch=raw_engine.get("sweeps_per_batch", 1_000),
-                batches=raw_engine.get("batches", 50_000),
+                sweeps_per_batch=raw_engine.get("sweeps_per_batch"),
+                max_training_batches=raw_engine.get("max_training_batches"),
+                production_batches=raw_engine.get("production_batches"),
             ),
             engine=LSMCConfig(
-                min_m=raw_engine.get("min_m", -130),
-                max_m=raw_engine.get("max_m", 130),
-                max_disp=raw_engine.get("max_disp", 0.1),
+                min_m=raw_engine.get("min_m"),
+                max_m=raw_engine.get("max_m"),
+                max_disp=raw_engine.get("max_disp"),
             ),
             wl=WLSimConfig(
                 initial_ln_f=raw_engine.get("initial_ln_f", 1.0),
+                target_ln_f=raw_engine.get("target_ln_f", 1.0e-7),
                 flatness_tolerance=raw_engine.get("flatness_tolerance", 0.2),
                 stage_reduction_factor=raw_engine.get("stage_reduction_factor", 0.5),
             ),
@@ -182,6 +185,76 @@ def print_summary(
     console.print(table)
 
 
+def training(
+    progress: SimProgress, engine: LSMCEngine, wl: WLSim, config: Config, outdir: str
+) -> None:
+    sim_config = config.simulation
+
+    progress.reset_total(sim_config.max_training_batches, "Training")
+
+    for batch in range(1, sim_config.max_training_batches + 1):
+        engine.run_batch(
+            sweeps=sim_config.sweeps_per_batch,
+            max_disp=config.engine.max_disp,
+        )
+        wl.normalize_bias_weights()
+        wl.record_batch(config.engine.m_off, config.system.n_particles)
+
+        progress.advance(status=wl.status())
+
+        # If histogram is flat update wl_ln_f
+        if not wl.is_visit_counts_flat():
+            continue
+
+        wl.update_wl_ln_f()
+        progress.console.log(
+            "[bold yellow][UPDATED][/] ln(f) dropped to [bold white]"
+            f"{wl.lsmc.wl_ln_f:.10f}[/] at "
+            f"{batch * sim_config.sweeps_per_batch} sweeps."
+        )
+
+        # If target is reached, reset wl_ln_f to 0.0 and move onto production run
+        if engine.wl_ln_f > config.wl.target_ln_f:
+            continue
+
+        wl.fix_bias()
+        progress.console.log(
+            "[bold green][CONVERGED][/] Converged at [bold white]"
+            f"{batch * sim_config.sweeps_per_batch} sweeps."
+        )
+        break
+    else:
+        wl.fix_bias()
+        progress.console.log(
+            "[bold green][CONVERGED][/] Max training run reached at [bold white]"
+            f"{sim_config.max_training_batches} sweeps."
+        )
+
+
+def production(
+    progress: SimProgress, engine: LSMCEngine, wl: WLSim, config: Config, outdir: str
+) -> None:
+    sim_config = config.simulation
+
+    progress.reset_total(sim_config.production_batches, "Production")
+
+    for batch in range(1, sim_config.production_batches + 1):
+        engine.run_batch(
+            sweeps=sim_config.sweeps_per_batch,
+            max_disp=config.engine.max_disp,
+        )
+        wl.normalize_bias_weights()
+        wl.record_production_batch(config.engine.m_off, config.system.n_particles)
+
+        progress.advance(status=wl.status())
+
+        if batch > config.output.plot_from and batch % config.output.sample_int == 0:
+            filename = save_sample_plot(wl, sim_config, config.output, outdir, batch)
+            progress.console.log(
+                f"[bold red][SAVED][/] Saved energy estimate graph to {filename}"
+            )
+
+
 def run_sim(
     seed: int,
     base_dir: str,
@@ -200,42 +273,15 @@ def run_sim(
     outdir = os.path.join(base_dir, f"seed_{seed}")
     os.makedirs(outdir, exist_ok=True)
     progress = SimProgress(
-        total_batches=sim_config.batches,
-        label="Simulating",
+        total_batches=0,
         print_interval=config.output.print_int,
     )
 
     interrupted = False
     try:
         with progress:
-            for batch in range(1, sim_config.batches + 1):
-                engine.run_batch(
-                    sweeps=sim_config.sweeps_per_batch,
-                    max_disp=config.engine.max_disp,
-                )
-                wl.normalize_bias_weights()
-                wl.record_batch(config.engine.m_off, config.system.n_particles)
-
-                if wl.is_visit_counts_flat():
-                    wl.advance_wl_stage()
-                    progress.console.log(
-                        "[bold green][CONVERGED][/] ln(f) dropped to [bold white]"
-                        f"{wl.lsmc.wl_ln_f:.10f}[/] at "
-                        f"{batch * sim_config.sweeps_per_batch} sweeps."
-                    )
-
-                if (
-                    batch > config.output.plot_from
-                    and batch % config.output.sample_int == 0
-                ):
-                    filename = save_sample_plot(
-                        wl, sim_config, config.output, outdir, batch
-                    )
-                    progress.console.log(
-                        f"[bold red][SAVED][/] Saved energy estimate graph to {filename}"
-                    )
-
-                progress.advance(status=wl.status())
+            training(progress, engine, wl, config, outdir)
+            production(progress, engine, wl, config, outdir)
     except KeyboardInterrupt:
         interrupted = True
     finally:

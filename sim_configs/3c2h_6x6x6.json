@@ -16,8 +16,9 @@
     "min_m": -130,
     "max_m": 130,
     "max_disp": 0.1,
-    "initial_ln_f": 1.0,
-    "batches": 50000,
+    "target_ln_f": 1e-7,
+    "max_training_batches": 20000,
+    "production_batches": 50000,
     "sweeps_per_batch": 1000
   },
   "output": {
