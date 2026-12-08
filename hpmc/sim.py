@@ -17,7 +17,8 @@ from rich.progress import (
 class SimConfig:
     # Batch config
     sweeps_per_batch: int = 1_000
-    batches: int = 50_000
+    max_training_batches: int = 20_000
+    production_batches: int = 50_000
 
 
 @dataclass
@@ -114,6 +115,14 @@ class SimProgress:
             or self.batches_completed == self.total_batches
         ):
             self._print_status()
+
+    def reset_total(self, total: int, label: str | None = None) -> None:
+        if self._progress is not None:
+            assert self._task_id is not None, "TaskID has to be defined"
+            if label is not None:
+                self.label = label
+            self._progress.reset(self._task_id, total=total)
+            self.batches_completed = 0
 
     def _print_status(self) -> None:
         message = (

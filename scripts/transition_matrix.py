@@ -422,11 +422,11 @@ round_trips = 0
 convergence_reached = False
 
 # The loop controls the TMMC updates; SimProgress only reports run progress.
-cfg = SimConfig(sweeps_per_batch=sweeps_per_batch, batches=max_batches)
+cfg = SimConfig(sweeps_per_batch=sweeps_per_batch, production_batches=max_batches)
 outdir = f"tmmc_seed_{seed}"
 os.makedirs(outdir, exist_ok=True)
 with SimProgress(
-    total_batches=cfg.batches,
+    total_batches=cfg.production_batches,
     label="TMMC training",
     print_interval=10,
 ) as progress:
