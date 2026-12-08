@@ -23,7 +23,7 @@
     "sweeps_per_batch": 1000
   },
   "output": {
-    "print_int": 10,
+    "print_int": 100,
     "sample_int": 500,
     "e_scale": 100000.0,
     "min_e": -500.0,

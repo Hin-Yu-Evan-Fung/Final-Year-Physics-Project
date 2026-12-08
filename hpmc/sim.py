@@ -117,12 +117,13 @@ class SimProgress:
             self._print_status()
 
     def reset_total(self, total: int, label: str | None = None) -> None:
+        self.batches_completed = 0
+        self.total_batches = total
+        if label is not None:
+            self.label = label
         if self._progress is not None:
             assert self._task_id is not None, "TaskID has to be defined"
-            if label is not None:
-                self.label = label
             self._progress.reset(self._task_id, total=total)
-            self.batches_completed = 0
 
     def _print_status(self) -> None:
         message = (
