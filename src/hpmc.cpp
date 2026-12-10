@@ -4,6 +4,7 @@
 #include "nb_utils.hpp"
 #include "state/state.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <nanobind/nanobind.h>
 #include <nanobind/stl/array.h>
@@ -167,6 +168,20 @@ NB_MODULE(hpmc_ext, m) {
           },
           nb::arg("from_M"), nb::arg("to_M"),
           "Returns the collection matrix value at (from_M, to_M)")
+      .def_prop_ro(
+          "collection_matrix",
+          [](const LSMCEngine &engine) {
+            const auto &collection = engine.transition_matrix().collection();
+            const std::size_t num_bins = static_cast<std::size_t>(
+                static_cast<std::int64_t>(engine.max_M()) -
+                static_cast<std::int64_t>(engine.min_M()) + 1);
+            const std::size_t shape[2] = {num_bins, num_bins};
+            return nb::ndarray<nb::numpy, const double, nb::ndim<2>,
+                               nb::c_contig>(collection.data(), 2, shape,
+                                             nb::handle());
+          },
+          nb::rv_policy::reference_internal,
+          "Returns a read-only NumPy view of the collection matrix.")
       .def("reset_transition_matrix", &LSMCEngine::reset_transition_matrix,
            "Resets the transition matrix.")
       .def("reset_visit_counts", &LSMCEngine::reset_visit_counts,
