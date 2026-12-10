@@ -1,3 +1,5 @@
+import numpy as np
+
 import hpmc
 from hpmc.utils.lattice import generate_lattice
 
@@ -37,6 +39,24 @@ def test_collection_counts_from_python():
     )
 
     assert total == sweeps * fcc.n()
+
+    # Changing the sampling bias must leave every collection entry intact.
+    before = np.array([
+        [engine.collection_count(i, j) for j in range(min_M, max_M + 1)]
+        for i in range(min_M, max_M + 1)
+    ])
+    engine.set_bias_weights(np.linspace(-2.0, 0.0, max_M - min_M + 1))
+    after = np.array([
+        [engine.collection_count(i, j) for j in range(min_M, max_M + 1)]
+        for i in range(min_M, max_M + 1)
+    ])
+    np.testing.assert_array_equal(after, before)
+    engine.run_batch(sweeps=sweeps, max_disp=0.1)
+    assert sum(
+        engine.collection_count(i, j)
+        for i in range(min_M, max_M + 1)
+        for j in range(min_M, max_M + 1)
+    ) == 2 * sweeps * fcc.n()
 
     engine.reset_transition_matrix()
 

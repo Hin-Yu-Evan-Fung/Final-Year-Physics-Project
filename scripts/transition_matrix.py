@@ -1,3 +1,8 @@
+import time
+
+# Include imports, training, measurement and output saving in the total runtime.
+script_start_time = time.perf_counter()
+
 import argparse
 import matplotlib.pyplot as plt
 from matplotlib.figure import Figure
@@ -12,7 +17,7 @@ from hpmc.utils.lattice import generate_lattice
 from hpmc.sim import Sim, SimConfig
 from hpmc.utils.plot import save_1d_plot
 
-"""TMMC-only experiment with progressive bias estimation.
+"""TMMC experiment with bias training followed by collection-matrix measurement.
 
 Collect unbiased proposal counts while sampling with the current bias. The
 default estimator uses weighted least squares throughout training. Eigenvector
@@ -20,18 +25,24 @@ mode uses least squares for exploration until the full range connects, then
 solves the stationary eigenvector equation at eigenvalue 1 in high precision.
 Until the graphs connect, their relative offsets and unsampled-bin weights
 are exploration guesses, not measured equilibrium probabilities.
+Still need to implement Wang-Landau into eigenvector method TMMC and then run on SCRTP to check speeds.
 """
 
 # %% 1. Simulation settings (Standard result at density 0.7778)
-parser = argparse.ArgumentParser(description="Train a TMMC sampling bias.")
+parser = argparse.ArgumentParser(description="Train a TMMC bias, then estimate entropy from the cumulative collection matrix.")
 parser.add_argument(
     "--bias-method", choices=("least_squares", "eigenvector"),
     default="least_squares", help="Estimator used after the full range connects.",
 )
 parser.add_argument("--seed", type=int, default=None, help="Optional fixed training seed.")
+parser.add_argument("--production-sweeps", type=int, default=100_000_000, help="Measurement sweeps after training; 0 means train only.")
+parser.add_argument("--equilibration-sweeps", type=int, default=10_000, help="Settling sweeps between training and measurement.")
+parser.add_argument("--bias-update-interval", type=int, default=10_000, help="Measurement sweeps between bias updates.")
 args = parser.parse_args()
 if args.seed is not None and args.seed < 0:
     parser.error("--seed must be nonnegative")
+if args.production_sweeps < 0 or args.equilibration_sweeps < 0 or args.bias_update_interval < 1:
+    parser.error("Sweep budgets must be nonnegative and the bias-update interval positive")
 
 radius = 0.5
 
@@ -170,8 +181,11 @@ def run_collection_batch() -> np.ndarray:
     max_disp=max_disp,
     )
 
-    macrostates = np.arange(min_M, max_M + 1)
+    return read_collection()
 
+
+def read_collection() -> np.ndarray:
+    """Read all accumulated counts without advancing or resetting the engine."""
     return np.array([
         [engine.collection_count(i, j) for j in macrostates]
         for i in macrostates
@@ -683,12 +697,12 @@ def observe_round_trip(M, left_threshold, right_threshold, anchor, crossed, trip
 
 # %% Main bias-update loop
 max_batches = 20000
-bias_history = []
+bias_updates = 0
 learned = np.zeros(n_bins, dtype=bool)
 
 # Initial diagnostic settings; agreement across independent runs is still needed.
 convergence_window = 100
-bias_tolerance = 0.05 # Natural-log units relative to M = 0.
+bias_tolerance = 0.03 # Natural-log units relative to M = 0.
 min_recent_attempts = 50
 min_recent_round_trips = 3
 convergence_history = deque(maxlen=convergence_window + 1)
@@ -805,7 +819,7 @@ with Sim(
             continue
 
         engine.set_bias_weights(bias)
-        bias_history.append(bias.copy())
+        bias_updates += 1
 
         print(f"Locally estimated bins: {np.count_nonzero(estimated)}/{n_bins}")
         for members in components:
@@ -818,7 +832,7 @@ with Sim(
         if np.all(estimated) and len(components) == 1:
             print("  Full range connected; convergence still needs checking")
 
-        print(f"Applied bias update {len(bias_history)} ({bias_method})")
+        print(f"Applied bias update {bias_updates} ({bias_method})")
 
         convergence_history.append(
             (collection.copy(), bias.copy(), fully_connected, round_trips)
@@ -833,10 +847,11 @@ with Sim(
         )
         print(f"Convergence check: {reason}")
         if convergence_reached:
-            print("Practical stopping criteria met. Bias frozen; validate separately.")
+            print("Training stopping criteria met; saving bias before measurement.")
             np.savez_compressed(
             bias_file,
             bias_weights=np.array(engine.bias_weights, copy=True),
+            collection=collection,
             min_M=min_M,
             max_M=max_M,
             radius=radius,
@@ -856,11 +871,145 @@ with Sim(
             sim.save_bias_plots = True
             break
 
-print(f"Finished with {len(bias_history)} bias updates")
+print(f"Training finished with {bias_updates} bias updates")
 if not convergence_reached:
     print("Run ended without meeting the convergence checks.")
 
 if convergence_reached:
     print(f"Saved bias plots in {outdir}")
 
+
+# %% Collection-matrix entropy: retain the engine, RNG, states and all counts.
+def entropy_from_log_probabilities(log_probabilities, min_M, n_particles):
+    """Return (S_HCP - S_FCC)/(N k_B) from the estimated unbiased log p(M).
+
+    Entries start at min_M. An arbitrary constant offset is allowed. For our
+    symmetric switch rule, the M=0 gateway has equal equilibrium phase weights.
+    """
+    log_p = np.asarray(log_probabilities, dtype=np.float64)
+    if log_p.ndim != 1 or not np.all(np.isfinite(log_p)):
+        raise ValueError("Log probabilities must be a finite 1D array")
+    if isinstance(min_M, bool) or not isinstance(min_M, (int, np.integer)):
+        raise ValueError("min_M must be an integer")
+    if (isinstance(n_particles, bool)
+            or not isinstance(n_particles, (int, np.integer)) or n_particles <= 0):
+        raise ValueError("n_particles must be a positive integer")
+    zero_index = -min_M
+    if not 0 < zero_index < len(log_p) - 1:
+        raise ValueError("The range must contain negative M, zero and positive M")
+    log_half_gateway = log_p[zero_index] - np.log(2.0)
+    log_P_fcc = np.logaddexp(np.logaddexp.reduce(log_p[:zero_index]), log_half_gateway)
+    log_P_hcp = np.logaddexp(np.logaddexp.reduce(log_p[zero_index + 1:]), log_half_gateway)
+    return (log_P_hcp - log_P_fcc) / n_particles
+
+
+if convergence_reached and args.production_sweeps > 0:
+    print("Starting cumulative collection-matrix measurement with the same engine")
+    training_collection = read_collection()
+    training_sweeps = batch * sweeps_per_batch
+    engine.run_batch(sweeps=args.equilibration_sweeps, max_disp=max_disp)
+
+    # Visits are diagnostics only. Entropy is estimated from accumulated unbiased
+    # transition counts, so it does not require the history of sampling biases.
+    histogram = np.zeros((2, n_bins), dtype=np.int64)
+    sampled_sweeps, delta_s_history = [], []
+    bias_update_sweeps, applied_bias_methods = [], []
+    phase_changes, previous_phase = 0, None
+    bias = np.array(engine.bias_weights, copy=True)
+
+    for sweep in range(1, args.production_sweeps + 1):
+        engine.run_batch(sweeps=1, max_disp=max_disp)
+        phase = 0 if engine.active_lattice == hpmc.LatticeType.A else 1
+        index = engine.M - min_M
+        histogram[phase, index] += 1
+        if previous_phase is not None and phase != previous_phase:
+            phase_changes += 1
+        previous_phase = phase
+
+        # Fit once for both entropy and bias updates, including a final estimate
+        # from the complete collection matrix even when no further moves remain.
+        if sweep % args.bias_update_interval == 0 or sweep == args.production_sweeps:
+            collection = read_collection()
+            expected_attempts = (training_sweeps + args.equilibration_sweeps + sweep) * n_particles
+            test_collection_matrix(collection, expected_attempts)
+            estimate = np.nan
+            log_probabilities = np.full(n_bins, np.nan)
+            probability_method = "unavailable"
+            try:
+                # Reuse the original training solvers, including eigenvector mode.
+                if args.bias_method == "eigenvector":
+                    stationary = calculate_high_precision_bias(collection)
+                    new_bias = stationary["bias"]
+                    applied_method = "stationary eigenvector"
+                else:
+                    new_bias, _, learned = calculate_bias(collection, bias, learned)
+                    applied_method = "weighted least squares"
+            except (RuntimeError, np.linalg.LinAlgError) as error:
+                print(f"Measurement sweep {sweep}: entropy unavailable; bias unchanged: {error}")
+            else:
+                # Both solvers estimate log p(M), up to a constant. These are
+                # inferred probabilities, not weights for reweighting visits.
+                log_probabilities = new_bias - np.logaddexp.reduce(new_bias)
+                probability_method = applied_method
+                estimate = entropy_from_log_probabilities(log_probabilities, min_M, n_particles)
+                if sweep < args.production_sweeps:
+                    engine.set_bias_weights(new_bias)
+                    bias = new_bias
+                    bias_update_sweeps.append(sweep)
+                    applied_bias_methods.append(applied_method)
+                    print(f"Measurement sweep {sweep}: updated bias ({applied_method}); collection retained")
+            sampled_sweeps.append(sweep)
+            delta_s_history.append(estimate)
+
+        if sweep % 10_000 == 0:
+            print(f"Measurement {sweep}/{args.production_sweeps}: FCC={histogram[0].sum()}, HCP={histogram[1].sum()}, phase changes={phase_changes}")
+
+    collection = read_collection()
+    expected_attempts = (training_sweeps + args.equilibration_sweeps + args.production_sweeps) * n_particles
+    test_collection_matrix(collection, expected_attempts)
+    assert np.all(collection >= training_collection)
+    assert histogram.sum() == args.production_sweeps
+    np.testing.assert_array_equal(engine.bias_weights, bias)
+    delta_s_over_kB = delta_s_history[-1]
+    delta_S_over_kB = n_particles * delta_s_over_kB
+    results_file = f"{outdir}/fcc_hcp_free_energy_results.npz"
+    np.savez_compressed(
+        results_file, histogram=histogram, collection=collection,
+        log_probabilities=log_probabilities, probability_method=probability_method,
+        entropy_estimator="cumulative collection matrix",
+        bias_weights=bias, bias_update_interval=args.bias_update_interval,
+        bias_update_sweeps=np.asarray(bias_update_sweeps),
+        applied_bias_methods=np.asarray(applied_bias_methods, dtype=str),
+        requested_bias_method=args.bias_method, min_M=min_M, max_M=max_M,
+        packing_fraction=packing_fraction, radius=radius, nx=nx, ny=ny, nz=nz,
+        lattice_a="fcc", lattice_b="hcp", n_particles=n_particles, seed=seed,
+        training_sweeps=training_sweeps, equilibration_sweeps=args.equilibration_sweeps,
+        production_sweeps=args.production_sweeps, observed_phase_changes=phase_changes,
+        delta_S_over_kB=delta_S_over_kB, delta_s_over_kB=delta_s_over_kB,
+        sampled_sweeps=np.asarray(sampled_sweeps), delta_s_history=np.asarray(delta_s_history),
+    )
+    print(f"Saved {results_file}; ΔS_HCP−FCC/(N k_B) = {delta_s_over_kB:.8g}")
+    if not np.isfinite(delta_s_over_kB):
+        print("Entropy unavailable: the final collection-matrix fit did not succeed")
+
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.plot(sampled_sweeps, -1e5 * np.asarray(delta_s_history), label="Cumulative collection-matrix estimate")
+    ax.axhline(133, color="black", linestyle="--", label="Published reference: 133 ± 3")
+    ax.axhspan(130, 136, color="grey", alpha=0.2)
+    ax.set_xlabel("Production sweeps (after equilibration)")
+    ax.set_ylabel(r"$10^5(S_{\mathrm{FCC}}-S_{\mathrm{HCP}})/(N k_B)$")
+    ax.set_title("Running FCC–HCP entropy difference")
+    ax.legend()
+    ax.grid(alpha=0.3)
+    fig.tight_layout()
+    fig.savefig(f"{outdir}/fcc_hcp_free_energy.png", dpi=150)
+    plt.close(fig)
+
 print(f"Seed:{seed}")
+elapsed_seconds = time.perf_counter() - script_start_time
+hours, remainder = divmod(int(elapsed_seconds), 3600)
+minutes, seconds = divmod(remainder, 60)
+print(
+    f"Total script runtime: {hours:02d}:{minutes:02d}:{seconds:02d} "
+    f"(HH:MM:SS; {elapsed_seconds:.2f} seconds)"
+)
