@@ -4,27 +4,15 @@ import os
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-import numpy as np
 from rich.console import Console
 from rich.table import Table
 
 import hpmc
 from hpmc.hpmc_ext import LSMCEngine
 from hpmc.sim import LSMCConfig, SimConfig, SimProgress
+from hpmc.sim_utils import OutputConfig, save_sample_plot, save_summary_plots
 from hpmc.sphere_sim import LatticeConfig, SystemConfig, build_sphere_state
-from hpmc.utils.plot import save_1d_plot
 from hpmc.wl_sim import WLSim, WLSimConfig
-
-
-@dataclass
-class OutputConfig:
-    print_int: int = 10
-    sample_int: int = 500
-    plot_from: int = 2000
-    e_scale: float = 1e5
-    min_e: float = -500.0
-    max_e: float = 500.0
-    benchmark_e: float | None = 133.0
 
 
 @dataclass
@@ -78,60 +66,6 @@ class Config:
             "output": asdict(self.output),
         }
         Path(path).write_text(json.dumps(raw, indent=2))
-
-
-def save_summary_plots(wl: WLSim, outdir: str) -> None:
-    min_m = wl.lsmc.min_M
-    max_m = wl.lsmc.max_M
-    m_axis = np.arange(min_m, max_m + 1, dtype=np.int32)
-
-    save_1d_plot(
-        m_axis,
-        wl.lsmc.bias_weights,
-        f"{outdir}/final_bias.png",
-        "Sampling bias",
-        "Overlap parameter M",
-        "Bias",
-        xlim=(min_m, max_m),
-    )
-    save_1d_plot(
-        m_axis,
-        np.exp(wl.lsmc.bias_weights),
-        f"{outdir}/final_bias_exp.png",
-        "Exponentiated sampling bias",
-        "Overlap parameter M",
-        "Exp(Bias)",
-        xlim=(min_m, max_m),
-    )
-
-
-def save_sample_plot(
-    wl: WLSim,
-    sim_config: SimConfig,
-    output_config: OutputConfig,
-    outdir: str,
-    batch: int,
-) -> str:
-    sweeps = sim_config.sweeps_per_batch
-    filename = f"{outdir}/convergence_batch_{batch}.png"
-    benchmark = output_config.benchmark_e
-    hline = (
-        (benchmark, f"Literature Benchmark ({benchmark})")
-        if benchmark is not None
-        else None
-    )
-
-    save_1d_plot(
-        np.arange(output_config.plot_from * sweeps, batch * sweeps, sweeps),
-        np.array(wl.delta_F_hist[output_config.plot_from :]) * output_config.e_scale,
-        filename,
-        f"Free Energy Convergence (Batch: {batch})",
-        "No. of Monte Carlo Sweeps",
-        "Free energy estimate ($10^5k_BT$)",
-        ylim=(output_config.min_e, output_config.max_e),
-        hline=hline,
-    )
-    return filename
 
 
 def print_summary(
@@ -249,7 +183,9 @@ def production(
         progress.advance(status=wl.status())
 
         if batch > config.output.plot_from and batch % config.output.sample_int == 0:
-            filename = save_sample_plot(wl, sim_config, config.output, outdir, batch)
+            filename = save_sample_plot(
+                wl.delta_F_hist, sim_config, config.output, outdir, batch
+            )
             progress.console.log(
                 f"[bold red][SAVED][/] Saved energy estimate graph to {filename}"
             )
@@ -272,6 +208,8 @@ def run_sim(
 
     outdir = os.path.join(base_dir, f"seed_{seed}")
     os.makedirs(outdir, exist_ok=True)
+    config.save(f"{outdir}/config.json")
+
     progress = SimProgress(
         total_batches=0,
         print_interval=config.output.print_int,
@@ -286,7 +224,7 @@ def run_sim(
         interrupted = True
     finally:
         wl.save_result(outdir)
-        save_summary_plots(wl, outdir)
+        save_summary_plots(wl.lsmc, outdir)
         print_summary(
             wl,
             sim_config,

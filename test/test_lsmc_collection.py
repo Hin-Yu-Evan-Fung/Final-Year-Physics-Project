@@ -1,4 +1,5 @@
 import hpmc
+import numpy as np
 from hpmc.utils.lattice import generate_lattice
 
 
@@ -30,6 +31,10 @@ def test_collection_counts_from_python():
 
     engine.run_batch(sweeps=sweeps, max_disp=0.1)
 
+    collection_matrix = engine.collection_matrix
+    assert collection_matrix.shape == (max_M - min_M + 1,) * 2
+    assert not collection_matrix.flags.writeable
+
     total = sum(
         engine.collection_count(from_M, to_M)
         for from_M in range(min_M, max_M + 1)
@@ -37,9 +42,12 @@ def test_collection_counts_from_python():
     )
 
     assert total == sweeps * fcc.n()
+    assert collection_matrix.sum() == total
 
     engine.reset_transition_matrix()
 
+    assert collection_matrix.sum() == 0.0
+    np.testing.assert_array_equal(collection_matrix, np.zeros_like(collection_matrix))
     assert all(
         engine.collection_count(from_M, to_M) == 0.0
         for from_M in range(min_M, max_M + 1)

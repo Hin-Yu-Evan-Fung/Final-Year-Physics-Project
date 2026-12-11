@@ -49,3 +49,31 @@ def save_1d_plot(
         ax.grid(True, linestyle="--", alpha=0.5)
 
     fig.savefig(filepath, dpi=dpi)
+
+
+def save_2d_matrix_plot(
+    matrix: np.ndarray,
+    filepath: str,
+    title: str,
+    xlabel: str,
+    ylabel: str,
+    colorbar_label: str = "Count",
+    dpi: int = 150,
+) -> None:
+    if matrix.ndim != 2:
+        raise ValueError("matrix must be two-dimensional")
+
+    fig = Figure(figsize=(6, 5))
+    ax = fig.subplots()
+    image = ax.imshow(
+        matrix,
+        origin="upper",
+        aspect="auto",
+        interpolation="nearest",
+    )
+    ax.set_title(title)
+    ax.set_xlabel(xlabel)
+    ax.set_ylabel(ylabel)
+    fig.colorbar(image, ax=ax, label=colorbar_label)
+    fig.tight_layout()
+    fig.savefig(filepath, dpi=dpi)

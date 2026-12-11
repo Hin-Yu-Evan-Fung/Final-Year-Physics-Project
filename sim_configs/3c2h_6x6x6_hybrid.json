@@ -1,0 +1,33 @@
+{
+  "system": {
+    "radius": 0.5,
+    "rho": 0.7778,
+    "nx": 6,
+    "ny": 6,
+    "nz": 6
+  },
+  "lattice_1": {
+    "sequence": "ABC"
+  },
+  "lattice_2": {
+    "sequence": "AB"
+  },
+  "lsmc": {
+    "min_m": -130,
+    "max_m": 130,
+    "max_disp": 0.1,
+    "target_ln_f": 1e-7,
+    "max_training_batches": 2000,
+    "production_batches": 5000,
+    "sweeps_per_batch": 10000
+  },
+  "output": {
+    "print_int": 10,
+    "sample_int": 50,
+    "plot_from": 200,
+    "e_scale": 100000.0,
+    "min_e": -500.0,
+    "max_e": 500.0,
+    "benchmark_e": 133.0
+  }
+}

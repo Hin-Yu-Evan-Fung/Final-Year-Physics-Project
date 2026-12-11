@@ -119,6 +119,7 @@ class SimProgress:
     def reset_total(self, total: int, label: str | None = None) -> None:
         self.batches_completed = 0
         self.total_batches = total
+        self.start_time = time.perf_counter()
         if label is not None:
             self.label = label
         if self._progress is not None:
