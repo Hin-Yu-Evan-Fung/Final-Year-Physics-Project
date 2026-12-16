@@ -1,0 +1,35 @@
+{
+  "system": {
+    "radius": 0.5,
+    "rho": 0.7778,
+    "nx": 6,
+    "ny": 6,
+    "nz": 6
+  },
+  "training": {
+    "min_m": -130,
+    "max_m": 130,
+    "max_disp": 0.1,
+    "batches": 20000,
+    "sweeps_per_batch": 1000,
+    "convergence_window": 100,
+    "bias_tolerance": 0.03,
+    "min_recent_attempts": 50,
+    "min_recent_round_trips": 3
+  },
+  "production": {
+    "sweeps": 50000000,
+    "equilibration_sweeps": 10000,
+    "bias_update_interval": 10000,
+    "entropy_block_sweeps": 1000000,
+    "adapt_bias": false
+  },
+  "output": {
+    "print_int": 10,
+    "e_scale": 100000.0,
+    "min_e": -100.0,
+    "max_e": 300.0,
+    "benchmark_e": 133.0,
+    "benchmark_error": 3.0
+  }
+}

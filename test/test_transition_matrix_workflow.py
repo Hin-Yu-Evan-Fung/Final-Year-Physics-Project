@@ -1,104 +1,106 @@
-"""Short end-to-end runs of the existing single-file TMMC script."""
+"""TMMC wrapper configuration, lifecycle, CLI and numerical estimators."""
 
-import ast
-from decimal import Decimal, localcontext
+import contextlib
+from dataclasses import asdict
+import importlib
+import io
+import json
 import os
 from pathlib import Path
-import re
 import subprocess
 import sys
+from types import SimpleNamespace
+from unittest.mock import patch
 
 import numpy as np
 import pytest
 
-
-SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "transition_matrix.py"
-
-
-def run_short_simulation(tmp_path, method="least_squares", production_sweeps=59, max_batches=100):
-    # Change runtime/physical constants in a temporary copy only. The relaxed
-    # stopping checks exercise stage transitions, not scientific convergence.
-    source = SCRIPT.read_text()
-    # The user can change the simulation range without breaking these short tests.
-    source, replaced = re.subn(r"^min_M, max_M = .+$", "min_M, max_M = -1, 1", source, flags=re.MULTILINE)
-    assert replaced == 1
-    packing_conversion = np.sqrt(2) * (4 / 3) * np.pi * 0.5**3
-    replacements = {
-        "reduced_density = 0.7778": f"reduced_density = {0.3 / packing_conversion!r}",
-        "sweeps_per_batch = 1000": "sweeps_per_batch = 20",
-        "max_batches = 20000": f"max_batches = {max_batches}",
-        "convergence_window = 100": "convergence_window = 10",
-        "bias_tolerance = 0.05": "bias_tolerance = 20.0",
-        "min_recent_attempts = 50": "min_recent_attempts = 1",
-        "min_recent_round_trips = 3": "min_recent_round_trips = 1",
-    }
-    for original, replacement in replacements.items():
-        assert source.count(original) == 1
-        source = source.replace(original, replacement)
-    script = tmp_path / "short_transition_matrix.py"
-    script.write_text(source)
-    runner = """
-import runpy
-import sys
 import hpmc
+from hpmc import tmmc
+from hpmc.tmmc import OutputConfig, ProductionConfig, SystemConfig, TMMCConfig, TrainingConfig
 
-original_engine = hpmc.LSMCEngine
-created = []
-def tracked_engine(*args, **kwargs):
-    engine = original_engine(*args, **kwargs)
-    created.append(engine)
-    return engine
-hpmc.LSMCEngine = tracked_engine
-sys.argv = sys.argv[1:]
-runpy.run_path(sys.argv[0], run_name='__main__')
-assert len(created) == 1, 'Training and measurement must share one engine'
-"""
-    environment = dict(os.environ, MPLBACKEND="Agg", PYTHONPATH=str(SCRIPT.parents[1]))
-    completed = subprocess.run(
-        [sys.executable, "-c", runner, str(script), "--bias-method", method,
-         "--seed", "7", "--production-sweeps", str(production_sweeps),
-         "--equilibration-sweeps", "2", "--bias-update-interval", "20"],
-        cwd=tmp_path, env=environment, capture_output=True, text=True, timeout=60,
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = ROOT / "scripts" / "transition_matrix.py"
+
+
+def short_config(production_sweeps=5999, max_batches=100, adaptive=False):
+    # Relaxed stopping checks exercise stage transitions, not scientific convergence.
+    conversion = np.sqrt(2) * (4 / 3) * np.pi * 0.5**3
+    return TMMCConfig(
+        system=SystemConfig(rho=0.3 / conversion),
+        training=TrainingConfig(min_m=-1, max_m=1, sweeps_per_batch=20,
+                                batches=max_batches, convergence_window=10,
+                                bias_tolerance=20.0, min_recent_attempts=1,
+                                min_recent_round_trips=1),
+        production=ProductionConfig(sweeps=production_sweeps, equilibration_sweeps=2,
+                                    bias_update_interval=2000, entropy_block_sweeps=2000,
+                                    adapt_bias=adaptive),
+        output=OutputConfig(print_int=10, plot_interval=4000, min_e=40, max_e=160),
     )
-    assert completed.returncode == 0, completed.stdout + completed.stderr
-    prefix = "tmmc_eigenvector" if method == "eigenvector" else "tmmc"
-    outdir = tmp_path / f"{prefix}_seed_7"
-    checkpoint = outdir / "converged_bias.npz" if method == "eigenvector" else tmp_path / "converged_bias.npz"
-    return completed, outdir, checkpoint
 
 
-@pytest.mark.parametrize("method", ["least_squares", "eigenvector"])
-def test_same_engine_counts_and_estimator_continue_into_measurement(tmp_path, method):
-    _, outdir, checkpoint = run_short_simulation(tmp_path, method)
+def run_short_simulation(tmp_path, production_sweeps=5999, max_batches=100, adaptive=False):
+    config = short_config(production_sweeps, max_batches, adaptive)
+    output = io.StringIO()
+    with patch("hpmc.LSMCEngine", wraps=hpmc.LSMCEngine) as engine_factory:
+        with contextlib.redirect_stdout(output):
+            outdir = tmmc.run_tmmc(7, tmp_path, config)
+        assert engine_factory.call_count == 1, "Training and measurement must share one engine"
+    return SimpleNamespace(stdout=output.getvalue()), outdir, outdir / "converged_bias.npz"
+
+
+@pytest.mark.parametrize("adaptive", [False, True])
+def test_same_engine_counts_and_cumulative_estimator(tmp_path, adaptive):
+    _, outdir, checkpoint = run_short_simulation(tmp_path, adaptive=adaptive)
     with np.load(checkpoint) as training, np.load(outdir / "fcc_hcp_free_energy_results.npz") as result:
         assert np.all(result["collection"] >= training["collection"])
-        assert result["collection"].sum() == training["collection"].sum() + 61 * 216
-        assert training["collection"].sum() == result["training_sweeps"] * 216
-        assert result["histogram"].sum() == 59
-        assert "entropy_histogram" not in result
+        assert result["collection"].sum() == training["collection"].sum() + 6001 * 216
+        assert result["production_collection"].sum() == 5999 * 216
+        np.testing.assert_array_equal(result["production_collection"], result["collection"] - result["production_baseline"])
+        assert result["histogram"].sum() == 5999
         assert str(result["entropy_estimator"]) == "cumulative collection matrix"
-        np.testing.assert_array_equal(result["sampled_sweeps"], [20, 40, 59])
-        np.testing.assert_array_equal(result["bias_update_sweeps"], [20, 40])
-        expected_method = "stationary eigenvector" if method == "eigenvector" else "weighted least squares"
-        assert np.all(result["applied_bias_methods"] == expected_method)
-        assert str(result["requested_bias_method"]) == method
-        # Reconstruct the final matrix estimate independently of the applied
-        # sampling bias, which was last updated at sweep 40 rather than 59.
+        np.testing.assert_array_equal(result["sampled_sweeps"], [2000, 4000, 5999])
+        np.testing.assert_array_equal(result["bias_update_sweeps"], [2000, 4000] if adaptive else [])
+        assert str(result["requested_bias_method"]) == "least_squares"
+        if not adaptive:
+            np.testing.assert_array_equal(result["bias_weights"], training["bias_weights"])
         helpers = load_matrix_helpers()
-        counts = result["collection"]
-        if method == "eigenvector":
-            inferred = helpers["calculate_high_precision_bias"](counts)["bias"]
-        else:
-            inferred, _, _ = helpers["calculate_bias"](counts, np.zeros(3), np.ones(3, bool))
-        expected_log_p = inferred - np.logaddexp.reduce(inferred)
+        expected_entropy, expected_log_p = helpers["measured_entropy"](result["collection"], -1, 216)
         np.testing.assert_allclose(result["log_probabilities"], expected_log_p, atol=1e-12)
-        probabilities = np.exp(expected_log_p)
-        p_fcc = probabilities[0] + 0.5 * probabilities[1]
-        p_hcp = probabilities[2] + 0.5 * probabilities[1]
-        assert result["delta_s_over_kB"] == pytest.approx(np.log(p_hcp / p_fcc) / 216)
+        assert result["delta_s_over_kB"] == pytest.approx(expected_entropy)
         assert result["delta_s_history"][-1] == result["delta_s_over_kB"]
-        assert str(result["probability_method"]) == expected_method
+        np.testing.assert_array_equal(result["delta_s_history"], result["cumulative_delta_s_history"])
+        production_entropy, production_log_p = helpers["measured_entropy"](result["production_collection"], -1, 216)
+        assert result["production_delta_s_history"][-1] == pytest.approx(production_entropy)
+        np.testing.assert_allclose(result["production_log_probabilities"], production_log_p)
+        assert str(result["probability_method"]) == "weighted least squares"
+        np.testing.assert_array_equal(result["block_lengths"], [2000, 2000, 1999])
+        np.testing.assert_array_equal(result["block_collections"].sum(axis=0), result["production_collection"])
+        for block, estimate in zip(result["block_collections"], result["block_delta_s"]):
+            try:
+                expected_block, _ = helpers["measured_entropy"](block, -1, 216)
+            except RuntimeError:
+                assert np.isnan(estimate)
+            else:
+                assert estimate == pytest.approx(expected_block)
+        if np.all(np.isfinite(result["block_delta_s"][:2])):
+            assert result["block_standard_error"] == pytest.approx(np.std(result["block_delta_s"][:2], ddof=1) / np.sqrt(2))
+        else:
+            assert np.isnan(result["block_standard_error"])
+        if adaptive:
+            assert np.all(np.isnan(result["histogram_delta_s_history"]))
+        else:
+            assert result["histogram_delta_s_history"][-1] == pytest.approx(
+                helpers["entropy_from_histogram"](result["histogram"], result["bias_weights"], 216))
     assert (outdir / "fcc_hcp_free_energy.png").exists()
+    assert not list(outdir.glob("convergence_sweep_*.png"))
+    saved_config = json.loads((outdir / "config.json").read_text())
+    assert saved_config["seed"] == 7
+    assert saved_config["production"]["sweeps"] == 5999
+    assert saved_config["production"]["adapt_bias"] is adaptive
+    assert saved_config["output"]["min_e"] == 40
+    assert (outdir / "final_bias.png").exists()
 
 
 def test_train_only_does_not_start_measurement(tmp_path):
@@ -115,29 +117,15 @@ def test_measurement_waits_for_training_stopping_checks(tmp_path):
 
 
 def load_matrix_helpers():
-    # Extract only numerical helpers; importing the script would start a run.
-    names = {
-        "calculate_transition_matrix", "reciprocal_components", "calculate_bias",
-        "_stationary_bias_at_precision", "calculate_high_precision_bias",
-        "entropy_from_log_probabilities",
-    }
-    tree = ast.parse(SCRIPT.read_text())
-    functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
-    namespace = {"np": np, "Decimal": Decimal, "localcontext": localcontext}
-    exec(compile(ast.Module(body=functions, type_ignores=[]), str(SCRIPT), "exec"), namespace)
-    return namespace
+    return vars(tmmc)
 
 
-@pytest.mark.parametrize("method", ["least_squares", "eigenvector"])
-def test_collection_matrix_with_known_equilibrium_phase_ratio(method):
+def test_collection_matrix_with_known_equilibrium_phase_ratio():
     helpers = load_matrix_helpers()
     # Symmetric flows give p(M) proportional to row totals [100, 200, 300].
     # Thus FCC = 100 + 200/2; HCP = 300 + 200/2; HCP/FCC = 2.
     collection = np.array([[80., 20., 0.], [20., 150., 30.], [0., 30., 270.]])
-    if method == "eigenvector":
-        log_p = helpers["calculate_high_precision_bias"](collection)["bias"]
-    else:
-        log_p, _, _ = helpers["calculate_bias"](collection, np.zeros(3), np.zeros(3, bool))
+    log_p, _, _ = helpers["calculate_bias"](collection, np.zeros(3), np.zeros(3, bool))
     entropy = helpers["entropy_from_log_probabilities"](log_p, -1, 216)
     assert entropy == pytest.approx(np.log(2.0) / 216)
 
@@ -162,3 +150,93 @@ def test_entropy_splits_gateway_and_supports_tiny_log_probabilities():
 def test_invalid_entropy_inputs_are_rejected(log_p, min_m, particles):
     with pytest.raises(ValueError):
         load_matrix_helpers()["entropy_from_log_probabilities"](log_p, min_m, particles)
+
+
+def test_measured_entropy_rejects_provisional_component_offsets():
+    # Both phases have locally measured slopes, but no measured phase ratio.
+    counts = np.array([[80., 20., 0., 0., 0.], [20., 80., 0., 0., 0.],
+                       [0., 0., 100., 0., 0.], [0., 0., 0., 80., 20.],
+                       [0., 0., 0., 20., 80.]])
+    with pytest.raises(RuntimeError, match="connected full range"):
+        load_matrix_helpers()["measured_entropy"](counts, -2, 216)
+
+
+def test_fixed_bias_histogram_reweighting_uses_lattice_identity_at_gateway():
+    entropy = load_matrix_helpers()["entropy_from_histogram"]
+    histogram = np.array([[10, 30, 0], [0, 10, 20]])
+    bias = np.log([2., 3., 4.])
+    expected = np.log((10 * 3 + 20 * 4) / (10 * 2 + 30 * 3)) / 216
+    assert entropy(histogram, bias, 216) == pytest.approx(expected)
+    assert entropy(histogram, bias + 1000, 216) == pytest.approx(expected)
+    assert np.isnan(entropy(np.array([[1, 0, 0], [0, 0, 0]]), bias, 216))
+
+
+def test_importing_legacy_script_does_not_create_engine(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    with patch("hpmc.LSMCEngine", side_effect=AssertionError("Import started a simulation")):
+        module = importlib.import_module("scripts.transition_matrix")
+        assert module.run_tmmc is tmmc.run_tmmc
+        assert module.calculate_high_precision_bias is tmmc.calculate_high_precision_bias
+    assert not list(tmp_path.iterdir())
+
+
+def test_config_roundtrip_and_cli_override(tmp_path):
+    config = short_config(production_sweeps=5999, max_batches=1)
+    source = tmp_path / "input.json"
+    source.write_text(json.dumps(asdict(config)))
+    assert TMMCConfig.from_json(source) == config
+    # Exercise both executable entry points without performing a production run.
+    for script in (SCRIPT, ROOT / "scripts" / "run_tmmc.py"):
+        base = tmp_path / script.stem
+        completed = subprocess.run(
+            [sys.executable, str(script), "--config", str(source), "--outdir", str(base),
+             "--seed", "23", "--production-sweeps", "0"],
+            env=dict(os.environ, MPLBACKEND="Agg"), capture_output=True, text=True, timeout=60,
+        )
+        assert completed.returncode == 0, completed.stdout + completed.stderr
+        saved = json.loads((base / "seed_23" / "config.json").read_text())
+        assert saved["production"]["sweeps"] == 0
+        assert not (base / "seed_23" / "fcc_hcp_free_energy_results.npz").exists()
+
+
+@pytest.mark.parametrize("section, key, value", [
+    ("training", "min_m", 0), ("training", "batches", 0),
+    ("production", "sweeps", -1), ("production", "bias_update_interval", 0),
+    ("output", "plot_interval", 0), ("output", "min_e", 200),
+])
+def test_invalid_config_rejected_before_creating_outputs(tmp_path, section, key, value):
+    config = short_config()
+    setattr(getattr(config, section), key, value)
+    with pytest.raises(ValueError):
+        tmmc.run_tmmc(1, tmp_path, config)
+    assert not list(tmp_path.iterdir())
+
+
+def test_retained_eigenvector_solvers():
+    counts = np.array([[80., 20., 0.], [20., 150., 30.], [0., 30., 270.]])
+    _, probabilities, _, _ = tmmc.calculate_eigenvector_bias(counts)
+    np.testing.assert_allclose(probabilities, [1/6, 2/6, 3/6])
+    high_precision = tmmc.calculate_high_precision_bias(counts)
+    np.testing.assert_allclose(high_precision["probabilities"], probabilities)
+
+
+def test_legacy_plot_interval_does_not_save_plots_or_add_checkpoints(tmp_path):
+    config = short_config(production_sweeps=5999, adaptive=True)
+    config.output.plot_interval = 3000
+    with contextlib.redirect_stdout(io.StringIO()):
+        outdir = tmmc.run_tmmc(7, tmp_path, config)
+    with np.load(outdir / "fcc_hcp_free_energy_results.npz") as result:
+        np.testing.assert_array_equal(result["sampled_sweeps"], [2000, 4000, 5999])
+        np.testing.assert_array_equal(result["bias_update_sweeps"], [2000, 4000])
+    assert not list(outdir.glob("convergence_sweep_*.png"))
+    assert (outdir / "fcc_hcp_free_energy.png").exists()
+
+
+def test_legacy_default_output_layout(tmp_path, monkeypatch):
+    source = tmp_path / "config.json"
+    source.write_text(json.dumps(asdict(short_config(production_sweeps=0, max_batches=1))))
+    monkeypatch.chdir(tmp_path)
+    with contextlib.redirect_stdout(io.StringIO()):
+        outdir = tmmc.main(["--config", str(source), "--seed", "7"])
+    assert outdir == Path("tmmc_seed_7")
+    assert (outdir / "config.json").exists()

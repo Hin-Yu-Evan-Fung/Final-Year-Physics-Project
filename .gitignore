@@ -50,6 +50,11 @@ build/
 *__pycache__*
 *.egg-info/
 
+# Simulation outputs (including saved run configs and summaries)
+/results/
+/tmmc_seed_*/
+/tmmc_eigenvector_seed_*/
+
 # data files
 *.csv
 *.png
